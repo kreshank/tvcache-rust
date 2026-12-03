@@ -47,6 +47,12 @@ pub struct ReplayReport {
     /// Time inside policy callbacks only; engine candidate building is excluded.
     pub policy_calls: u64,
     pub policy_ns: u64,
+    pub replay_wall_ns: u64,
+    pub candidate_build_wall_ns: u64,
+    pub candidates_scored: u64,
+    pub apply_eviction_wall_ns: u64,
+    /// Includes candidate selection and removal in the original enforcer.
+    pub original_enforcer_wall_ns: u64,
     #[serde(skip)]
     pub decisions: Vec<DecisionRecord>,
 }
@@ -325,8 +331,14 @@ pub async fn replay_observed(
         final_bytes: 0,
         policy_calls: 0,
         policy_ns: 0,
+        replay_wall_ns: 0,
+        candidate_build_wall_ns: 0,
+        candidates_scored: 0,
+        apply_eviction_wall_ns: 0,
+        original_enforcer_wall_ns: 0,
         decisions: Vec::new(),
     };
+    let started = Instant::now();
     let mut previous = None;
     for event in events {
         let (entry, access) = catalog.resolve(event)?;
@@ -456,6 +468,7 @@ pub async fn replay_observed(
         report.peak_bytes_before_enforcement = report.peak_bytes_before_enforcement.max(used);
         if let Some(p) = policy.as_mut() {
             while used > capacity {
+                let build_started = Instant::now();
                 let roots: Vec<_> = residents.values().collect();
                 let features: Vec<_> = roots
                     .iter()
@@ -474,6 +487,8 @@ pub async fn replay_observed(
                         features,
                     })
                     .collect();
+                report.candidate_build_wall_ns += build_started.elapsed().as_nanos() as u64;
+                report.candidates_scored += candidates.len() as u64;
                 let index = timed(&mut report, || {
                     p.choose_victim(Some(&entry), &candidates, &context(used))
                 })
@@ -484,6 +499,7 @@ pub async fn replay_observed(
                 if let Some(o) = observer.as_mut() {
                     o.observe(&context(used), &entry, &candidates, index)?;
                 }
+                let apply_started = Instant::now();
                 let root = candidate.root.clone();
                 let affected = candidate.affected.to_vec();
                 let bytes = candidate.reclaimable.resident_bytes;
@@ -500,6 +516,7 @@ pub async fn replay_observed(
                 tcg.number_of_nodes -= affected.len() as u32;
                 tcg.size_in_bytes -= bytes;
                 used -= bytes;
+                report.apply_eviction_wall_ns += apply_started.elapsed().as_nanos() as u64;
                 for id in &affected {
                     unregister_resident(&mut residents, id);
                     timed(&mut report, || {
@@ -511,7 +528,9 @@ pub async fn replay_observed(
                 report.evicted_entries += affected.len() as u64;
             }
         } else {
+            let enforce_started = Instant::now();
             let removed = ttl_and_watermark::enforce(Arc::clone(&cache), &config).await;
+            report.original_enforcer_wall_ns += enforce_started.elapsed().as_nanos() as u64;
             used -= removed.size_removed_in_bytes;
             report.evicted_entries += removed.nodes_removed as u64;
             if removed.nodes_removed > 0 {
@@ -560,6 +579,7 @@ pub async fn replay_observed(
         }
         report.peak_bytes_after_enforcement = report.peak_bytes_after_enforcement.max(used);
     }
+    report.replay_wall_ns = started.elapsed().as_nanos() as u64;
     report.final_bytes = used;
     report.hit_rate = if report.requests == 0 {
         0.0

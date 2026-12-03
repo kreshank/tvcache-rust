@@ -22,7 +22,8 @@ use types::CacheSharedObject;
 async fn main() -> io::Result<()> {
     init_tracing();
 
-    let listener = TcpListener::bind("0.0.0.0:7878").await?;
+    let bind = env::var("TVCACHE_BIND").unwrap_or_else(|_| "0.0.0.0:7878".into());
+    let listener = TcpListener::bind(&bind).await?;
     let eviction_policy_config = parse_eviction_policy_config();
 
     let cache_shared_object: CacheSharedObject = Arc::new(Mutex::new(TVCache::new()));
@@ -32,7 +33,7 @@ async fn main() -> io::Result<()> {
         cache_policy_enforcer::run_eviction_loop(eviction_cache, eviction_policy_config).await;
     });
 
-    info!("listening on 127.0.0.1:7878 with tokio");
+    info!(address = %listener.local_addr()?, "TVCache listening");
 
     loop {
         match listener.accept().await {
