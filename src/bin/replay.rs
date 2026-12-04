@@ -6,6 +6,7 @@ use std::{
 use tvcache::{
     candidates::CandidateDump,
     policy::{
+        admission::{parse_gate, AdmissionDump, Admitted, Gate},
         classic::ClassicPolicy,
         fifo::FifoPolicy,
         linear::{LinearPolicy, LinearWeights},
@@ -16,7 +17,7 @@ use tvcache::{
     replay::{replay_bytes, ReplayReport},
 };
 
-const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY (N MiB or NKiB) [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
+const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY (N MiB or NKiB) [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]] [--admission=second|learned:FILE|record:FILE]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,6 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut per_eviction = 32usize;
     let mut dump_seed = 0u64;
     let mut dump_affected = false;
+    let mut admission: Option<String> = None;
     let mut args = Vec::new();
     for arg in std::env::args().skip(1) {
         if let Some(dir) = arg.strip_prefix("--decisions=") {
@@ -37,6 +39,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dump_seed = n.parse()?;
         } else if arg == "--dump-affected" {
             dump_affected = true;
+        } else if let Some(spec) = arg.strip_prefix("--admission=") {
+            admission = Some(spec.to_string());
         } else {
             args.push(arg);
         }
@@ -55,6 +59,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if dump_path.is_some() && matches!(mode, "original" | "both" | "all") {
         return Err("--dump-candidates needs exactly one non-original policy".into());
     }
+    if admission.is_some() && mode == "original" {
+        return Err("--admission needs a policy to wrap; original has none".into());
+    }
+    if admission.as_deref().is_some_and(|s| s.starts_with("record:")) && matches!(mode, "both" | "all") {
+        return Err("--admission=record writes one dump; run a single policy".into());
+    }
     let dir = PathBuf::from(&args[0]);
     let capacity = parse_capacity(&args[2])?;
     let weights: LinearWeights = match args.get(3) {
@@ -70,6 +80,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let catalog = TraceCatalog::read(BufReader::new(File::open(dir.join("nodes.jsonl"))?))?;
     let events: Vec<AccessRecord> =
         read_jsonl(BufReader::new(File::open(dir.join("events.jsonl"))?))?;
+    let mut dumps: Vec<AdmissionDump> = Vec::new();
+    let mut gated = |policy: Box<dyn CachePolicy>| -> Result<Box<dyn CachePolicy>, Box<dyn std::error::Error>> {
+        let Some(spec) = admission.as_deref() else { return Ok(policy) };
+        let header = serde_json::json!({
+            "trace": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "trace_dir": dir,
+            "capacity_bytes": capacity,
+            "behavior_policy": policy.name(),
+        });
+        let gate = parse_gate(spec, header)?;
+        if let Gate::Record(dump) = &gate {
+            dumps.push(dump.clone());
+        }
+        Ok(Box::new(Admitted::new(policy, gate)))
+    };
     if let Some(path) = dump_path {
         let policy: Box<dyn CachePolicy> = match mode {
             "fifo" => Box::new(FifoPolicy::default()),
@@ -79,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "mlp" => Box::new(MlpPolicy::from_json(BufReader::new(File::open(&args[3])?))?),
             _ => unreachable!(),
         };
+        let policy = gated(policy)?;
         let header = serde_json::json!({
             "trace": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
             "trace_dir": dir,
@@ -90,6 +116,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             CandidateDump::new(out, per_eviction, dump_seed, header)?.with_affected(dump_affected);
         let report = replay_bytes(&catalog, &events, capacity, Some(policy), Some(&mut dump)).await?;
         dump.into_inner().flush()?;
+        for dump in &dumps {
+            dump.finish()?;
+        }
         write_decisions(decisions_dir.as_deref(), std::slice::from_ref(&report))?;
         serde_json::to_writer_pretty(io::stdout().lock(), &[report])?;
         println!();
@@ -105,24 +134,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &catalog,
                 &events,
                 capacity,
-                Some(Box::new(FifoPolicy::default())),
+                Some(gated(Box::new(FifoPolicy::default()))?),
                 None,
             )
             .await?,
         );
     }
     if matches!(mode, "linear" | "all") {
-        reports.push(replay_bytes(&catalog, &events, capacity, Some(Box::new(linear)), None).await?);
+        reports.push(replay_bytes(&catalog, &events, capacity, Some(gated(Box::new(linear))?), None).await?);
     }
     if matches!(mode, "lru" | "all") {
-        reports.push(replay_bytes(&catalog, &events, capacity, Some(Box::new(ClassicPolicy::lru())), None).await?);
+        reports.push(replay_bytes(&catalog, &events, capacity, Some(gated(Box::new(ClassicPolicy::lru()))?), None).await?);
     }
     if matches!(mode, "lfu" | "all") {
-        reports.push(replay_bytes(&catalog, &events, capacity, Some(Box::new(ClassicPolicy::lfu())), None).await?);
+        reports.push(replay_bytes(&catalog, &events, capacity, Some(gated(Box::new(ClassicPolicy::lfu()))?), None).await?);
     }
     if mode == "mlp" {
         let mlp = MlpPolicy::from_json(BufReader::new(File::open(&args[3])?))?;
-        reports.push(replay_bytes(&catalog, &events, capacity, Some(Box::new(mlp)), None).await?);
+        reports.push(replay_bytes(&catalog, &events, capacity, Some(gated(Box::new(mlp))?), None).await?);
+    }
+    for dump in &dumps {
+        dump.finish()?;
     }
     write_decisions(decisions_dir.as_deref(), &reports)?;
     serde_json::to_writer_pretty(io::stdout().lock(), &reports)?;
