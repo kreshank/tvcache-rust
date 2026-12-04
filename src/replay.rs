@@ -294,15 +294,33 @@ pub async fn replay_observed(
     catalog: &TraceCatalog,
     events: &[AccessRecord],
     capacity_mib: u32,
+    policy: Option<Box<dyn CachePolicy>>,
+    observer: Option<&mut dyn EvictionObserver>,
+) -> io::Result<ReplayReport> {
+    replay_bytes(catalog, events, capacity_mib as u64 * MIB, policy, observer).await
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// `replay_observed` with the budget in bytes. The original enforcer works in
+/// whole MiB, so it rejects any other budget.
+pub async fn replay_bytes(
+    catalog: &TraceCatalog,
+    events: &[AccessRecord],
+    capacity: u64,
     mut policy: Option<Box<dyn CachePolicy>>,
     mut observer: Option<&mut dyn EvictionObserver>,
 ) -> io::Result<ReplayReport> {
+    if policy.is_none() && capacity % MIB != 0 {
+        return Err(invalid("the original enforcer needs a whole-MiB budget"));
+    }
+    let capacity_mib =
+        u32::try_from(capacity / MIB).map_err(|_| invalid("budget too large for the enforcer"))?;
     let config = EvictionPolicyConfig::new(
         EvictionPolicyName::TtlAndWatermark,
         capacity_mib,
         capacity_mib,
     );
-    let capacity = capacity_mib as u64 * 1024 * 1024;
     let cache = Arc::new(Mutex::new(TVCache::new()));
     let mut residents: BTreeMap<EntryId, Resident> = BTreeMap::new();
     let mut used = 0u64;
