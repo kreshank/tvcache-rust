@@ -6,7 +6,7 @@ use std::{
 };
 use tvcache::{
     policy::{classic::ClassicPolicy, fifo::FifoPolicy, synthetic::*, CachePolicy},
-    replay::{check_decisions, replay, ReplayReport},
+    replay::{check_decisions, replay, replay_bytes, ReplayReport},
 };
 
 fn fixture(sequence: &[&str], bytes: u64) -> (TraceCatalog, Vec<AccessRecord>) {
@@ -300,4 +300,29 @@ async fn linear_uses_recomputed_history_and_records_weights() {
         .unwrap();
         assert_eq!(report.hits, if capacity == 0 { 0 } else { 3 });
     }
+}
+
+#[test]
+fn events_without_stored_features_still_load() {
+    let line = r#"{"event":"access","event_index":0,"time_ms":0.0,"task_id":"t","node_id":"n","rollout_id":"r"}"#;
+    let events: Vec<AccessRecord> = read_jsonl(line.as_bytes()).unwrap();
+    assert_eq!(events[0].features.access_count_before, 0);
+}
+
+#[tokio::test]
+async fn kib_budget_matches_mib_budget_and_tiny_budget_bypasses() {
+    let (catalog, events) = load(&dataset("balanced"), |n| n);
+    let mib = replay(&catalog, &events, 1, lru()).await.unwrap();
+    let kib = replay_bytes(&catalog, &events, 1024 * 1024, lru(), None).await.unwrap();
+    assert_eq!(serde_json::to_string(&mib.decisions).unwrap(), serde_json::to_string(&kib.decisions).unwrap());
+    let tiny = replay_bytes(&catalog, &events, 1024, lru(), None).await.unwrap();
+    checked(&tiny, &catalog, &events);
+    assert!(tiny.peak_bytes_after_enforcement <= 1024);
+    assert_eq!(tiny.hits + tiny.misses, events.len() as u64);
+}
+
+#[tokio::test]
+async fn original_enforcer_rejects_partial_mib_budget() {
+    let (catalog, events) = load(&dataset("balanced"), |n| n);
+    assert!(replay_bytes(&catalog, &events, 1536 * 1024, None, None).await.is_err());
 }

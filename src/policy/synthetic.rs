@@ -33,6 +33,8 @@ pub struct AccessRecord {
     pub task_id: String,
     pub node_id: String,
     pub rollout_id: String,
+    /// Not used by replay, which recomputes history; split traces omit it.
+    #[serde(default)]
     pub features: AccessFeatures,
 }
 

@@ -39,6 +39,9 @@ with `Box<dyn CachePolicy>`. No model runtime is required by the interface.
   other legal action is left, matching textbook "always admit" LRU/LFU.
 - Admission accepts any entry that fits both total budgets (`admit_if_fits`).
 
+Admission gates (`policy::admission::Admitted`) wrap any policy and only change
+`admission`; see docs/learned-policies.md.
+
 On flattened traces (every node made top-level), decisions are identical to a
 single-entry reference LRU/LFU; `cargo test --test replay flat_` checks that.
 `replay::check_decisions` rebuilds residency from any run's decision log and

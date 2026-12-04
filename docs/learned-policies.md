@@ -77,6 +77,17 @@ vectors on val. The objective is the mean over runs of savings as a fraction of
 achievable savings (`repeat_tool_time_ms`). `net` scores decision logs with
 `tvcache_eval`; `gross` and `hit` use the replay report and are much faster.
 
+## Admission
+
+`src/policy/admission.rs` wraps any policy with a gate (`replay --admission=`):
+`second` caches an entry only on a repeat request; `learned:FILE` caches it if
+a `tvcache-admission-v1` reuse classifier (rich features, logit output) scores
+at least its threshold; `record:FILE` always admits and writes a training row
+per decision. `tvcache_learn.admission` runs collect, train, tune and evaluate
+on a task split made by `tvcache_learn.split_trace`. Budgets are fractions of
+unique bytes, in KiB (`replay ... 512KiB`). Results: `results/admission-sql/`
+(no gain) and `results/admission-tbench/` (large gain).
+
 ## Caveats
 
 - Replay is result-only (no snapshots), so these policies do not yet choose snapshots.

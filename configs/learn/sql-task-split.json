@@ -1,0 +1,7 @@
+{
+  "_comment": "SkyRL-SQL skysql_temp1 split by task (seed 0, 0.6/0.1/0.3). Make with: python -m tvcache_learn.split_trace SKYSQL/replay runs/sql-split",
+  "train": ["../../runs/sql-split/train"],
+  "val": ["../../runs/sql-split/val"],
+  "test": ["../../runs/sql-split/test"],
+  "budget_fractions": [0.02, 0.05, 0.10, 0.25]
+}
