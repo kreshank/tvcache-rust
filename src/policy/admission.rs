@@ -135,7 +135,9 @@ pub fn parse_gate(spec: &str, header: serde_json::Value) -> Result<Gate, String>
         Some(("record", path)) => AdmissionDump::create(Path::new(path), header)
             .map(Gate::Record)
             .map_err(|e| format!("{path}: {e}")),
-        _ => Err(format!("expected second, learned:FILE or record:FILE, got {spec}")),
+        _ => Err(format!(
+            "expected second, learned:FILE or record:FILE, got {spec}"
+        )),
     }
 }
 
@@ -150,15 +152,30 @@ pub struct Admitted {
 impl Admitted {
     pub fn new(inner: Box<dyn CachePolicy>, gate: Gate) -> Self {
         let name = format!("{}+{}", inner.name(), gate.label());
-        Self { inner, gate, name, last: None }
+        Self {
+            inner,
+            gate,
+            name,
+            last: None,
+        }
     }
 }
 
 /// Rich features of the incoming entry, scored as a one-entry candidate.
-fn incoming(entry: &EntryMeta, charge: MemoryCharge, seen: &AccessFeatures, context: &CacheContext) -> Vec<f64> {
+fn incoming(
+    entry: &EntryMeta,
+    charge: MemoryCharge,
+    seen: &AccessFeatures,
+    context: &CacheContext,
+) -> Vec<f64> {
     let affected = [entry.id.clone()];
     features::rich(
-        &EvictionCandidate { root: entry, affected: &affected, reclaimable: charge, features: seen },
+        &EvictionCandidate {
+            root: entry,
+            affected: &affected,
+            reclaimable: charge,
+            features: seen,
+        },
         context,
     )
 }
@@ -179,12 +196,23 @@ impl CachePolicy for Admitted {
         Some(serde_json::json!({ "inner": self.inner.parameters(), "admission": gate }))
     }
 
-    fn on_access(&mut self, entry: &EntryMeta, seen: &AccessFeatures, outcome: AccessOutcome, context: &AccessContext) {
+    fn on_access(
+        &mut self,
+        entry: &EntryMeta,
+        seen: &AccessFeatures,
+        outcome: AccessOutcome,
+        context: &AccessContext,
+    ) {
         self.last = Some((entry.id.clone(), seen.clone()));
         self.inner.on_access(entry, seen, outcome, context);
     }
 
-    fn admission(&mut self, entry: &EntryMeta, charge: MemoryCharge, context: &CacheContext) -> AdmissionDecision {
+    fn admission(
+        &mut self,
+        entry: &EntryMeta,
+        charge: MemoryCharge,
+        context: &CacheContext,
+    ) -> AdmissionDecision {
         if self.inner.admission(entry, charge, context) == AdmissionDecision::Bypass {
             return AdmissionDecision::Bypass;
         }
@@ -194,16 +222,27 @@ impl CachePolicy for Admitted {
         };
         let admit = match &self.gate {
             Gate::Second => seen.access_count_before >= 1,
-            Gate::Learned(model) => model.probability(&incoming(entry, charge, &seen, context)) >= model.threshold,
+            Gate::Learned(model) => {
+                model.probability(&incoming(entry, charge, &seen, context)) >= model.threshold
+            }
             Gate::Record(dump) => {
                 dump.write(entry, context, &incoming(entry, charge, &seen, context));
                 true
             }
         };
-        if admit { AdmissionDecision::Admit } else { AdmissionDecision::Bypass }
+        if admit {
+            AdmissionDecision::Admit
+        } else {
+            AdmissionDecision::Bypass
+        }
     }
 
-    fn choose_victim(&mut self, incoming: Option<&EntryMeta>, candidates: &[EvictionCandidate<'_>], context: &CacheContext) -> Option<usize> {
+    fn choose_victim(
+        &mut self,
+        incoming: Option<&EntryMeta>,
+        candidates: &[EvictionCandidate<'_>],
+        context: &CacheContext,
+    ) -> Option<usize> {
         self.inner.choose_victim(incoming, candidates, context)
     }
 
@@ -219,12 +258,18 @@ impl CachePolicy for Admitted {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{classic::ClassicPolicy, mlp::{Activation, Layer}};
+    use crate::policy::{
+        classic::ClassicPolicy,
+        mlp::{Activation, Layer},
+    };
     use std::sync::{Arc, Mutex};
 
     fn meta(node: &str, bytes: u64) -> EntryMeta {
         EntryMeta {
-            id: EntryId { task_id: "t".into(), node_id: node.into() },
+            id: EntryId {
+                task_id: "t".into(),
+                node_id: node.into(),
+            },
             parent: None,
             path: vec![node.into()],
             depth: 1,
@@ -240,18 +285,30 @@ mod tests {
 
     fn ctx(capacity: u64) -> CacheContext {
         CacheContext {
-            access: AccessContext { event_index: 7, time_ms: 1.0 },
+            access: AccessContext {
+                event_index: 7,
+                time_ms: 1.0,
+            },
             used: MemoryCharge::default(),
-            capacity: MemoryCharge { resident_bytes: capacity, external_snapshot_bytes: u64::MAX },
+            capacity: MemoryCharge {
+                resident_bytes: capacity,
+                external_snapshot_bytes: u64::MAX,
+            },
         }
     }
 
     fn charge(bytes: u64) -> MemoryCharge {
-        MemoryCharge { resident_bytes: bytes, external_snapshot_bytes: 0 }
+        MemoryCharge {
+            resident_bytes: bytes,
+            external_snapshot_bytes: 0,
+        }
     }
 
     fn seen(count: u64) -> AccessFeatures {
-        AccessFeatures { access_count_before: count, ..Default::default() }
+        AccessFeatures {
+            access_count_before: count,
+            ..Default::default()
+        }
     }
 
     pub(crate) fn constant_model(bias: f64, threshold: f64) -> AdmissionModel {
@@ -283,15 +340,33 @@ mod tests {
     struct Recorder(Arc<Mutex<Vec<&'static str>>>);
 
     impl CachePolicy for Recorder {
-        fn name(&self) -> &str { "recorder" }
-        fn on_access(&mut self, _: &EntryMeta, _: &AccessFeatures, _: AccessOutcome, _: &AccessContext) {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+        fn on_access(
+            &mut self,
+            _: &EntryMeta,
+            _: &AccessFeatures,
+            _: AccessOutcome,
+            _: &AccessContext,
+        ) {
             self.0.lock().unwrap().push("access");
         }
-        fn admission(&mut self, _: &EntryMeta, c: MemoryCharge, x: &CacheContext) -> AdmissionDecision {
+        fn admission(
+            &mut self,
+            _: &EntryMeta,
+            c: MemoryCharge,
+            x: &CacheContext,
+        ) -> AdmissionDecision {
             self.0.lock().unwrap().push("admission");
             admit_if_fits(c, x)
         }
-        fn choose_victim(&mut self, _: Option<&EntryMeta>, _: &[EvictionCandidate<'_>], _: &CacheContext) -> Option<usize> {
+        fn choose_victim(
+            &mut self,
+            _: Option<&EntryMeta>,
+            _: &[EvictionCandidate<'_>],
+            _: &CacheContext,
+        ) -> Option<usize> {
             self.0.lock().unwrap().push("victim");
             Some(0)
         }
@@ -310,14 +385,25 @@ mod tests {
         assert_eq!(p.name(), "recorder+second");
         let e = meta("a", 10);
         p.on_access(&e, &seen(1), AccessOutcome::Miss, &ctx(100).access);
-        assert_eq!(p.admission(&e, charge(10), &ctx(100)), AdmissionDecision::Admit);
+        assert_eq!(
+            p.admission(&e, charge(10), &ctx(100)),
+            AdmissionDecision::Admit
+        );
         p.on_insert(&e, &ctx(100));
         let affected = [e.id.clone()];
         let f = seen(1);
-        let c = [EvictionCandidate { root: &e, affected: &affected, reclaimable: charge(10), features: &f }];
+        let c = [EvictionCandidate {
+            root: &e,
+            affected: &affected,
+            reclaimable: charge(10),
+            features: &f,
+        }];
         assert_eq!(p.choose_victim(Some(&e), &c, &ctx(100)), Some(0));
         p.on_remove(&e.id, RemovalReason::Capacity, &ctx(100));
-        assert_eq!(*log.lock().unwrap(), ["access", "admission", "insert", "victim", "remove"]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["access", "admission", "insert", "victim", "remove"]
+        );
     }
 
     #[test]
@@ -325,31 +411,57 @@ mod tests {
         let mut p = Admitted::new(Box::new(ClassicPolicy::lru()), Gate::Second);
         let e = meta("a", 10);
         p.on_access(&e, &seen(0), AccessOutcome::Miss, &ctx(100).access);
-        assert_eq!(p.admission(&e, charge(10), &ctx(100)), AdmissionDecision::Bypass);
+        assert_eq!(
+            p.admission(&e, charge(10), &ctx(100)),
+            AdmissionDecision::Bypass
+        );
         p.on_access(&e, &seen(1), AccessOutcome::Miss, &ctx(100).access);
-        assert_eq!(p.admission(&e, charge(10), &ctx(100)), AdmissionDecision::Admit);
+        assert_eq!(
+            p.admission(&e, charge(10), &ctx(100)),
+            AdmissionDecision::Admit
+        );
     }
 
     #[test]
     fn admission_without_matching_access_counts_as_unseen() {
         let mut p = Admitted::new(Box::new(ClassicPolicy::lru()), Gate::Second);
-        p.on_access(&meta("a", 10), &seen(5), AccessOutcome::Miss, &ctx(100).access);
-        assert_eq!(p.admission(&meta("b", 10), charge(10), &ctx(100)), AdmissionDecision::Bypass);
+        p.on_access(
+            &meta("a", 10),
+            &seen(5),
+            AccessOutcome::Miss,
+            &ctx(100).access,
+        );
+        assert_eq!(
+            p.admission(&meta("b", 10), charge(10), &ctx(100)),
+            AdmissionDecision::Bypass
+        );
     }
 
     #[test]
     fn inner_bypass_wins_over_gate() {
-        let mut p = Admitted::new(Box::new(ClassicPolicy::lru()), Gate::Learned(constant_model(50.0, 0.1)));
+        let mut p = Admitted::new(
+            Box::new(ClassicPolicy::lru()),
+            Gate::Learned(constant_model(50.0, 0.1)),
+        );
         let e = meta("a", 500);
         p.on_access(&e, &seen(3), AccessOutcome::Miss, &ctx(100).access);
-        assert_eq!(p.admission(&e, charge(500), &ctx(100)), AdmissionDecision::Bypass);
+        assert_eq!(
+            p.admission(&e, charge(500), &ctx(100)),
+            AdmissionDecision::Bypass
+        );
     }
 
     #[test]
     fn learned_admits_exactly_at_threshold() {
         let e = meta("a", 10);
-        for (threshold, expected) in [(0.5, AdmissionDecision::Admit), (0.6, AdmissionDecision::Bypass)] {
-            let mut p = Admitted::new(Box::new(ClassicPolicy::lru()), Gate::Learned(constant_model(0.0, threshold)));
+        for (threshold, expected) in [
+            (0.5, AdmissionDecision::Admit),
+            (0.6, AdmissionDecision::Bypass),
+        ] {
+            let mut p = Admitted::new(
+                Box::new(ClassicPolicy::lru()),
+                Gate::Learned(constant_model(0.0, threshold)),
+            );
             p.on_access(&e, &seen(0), AccessOutcome::Miss, &ctx(100).access);
             assert_eq!(p.admission(&e, charge(10), &ctx(100)), expected);
         }
@@ -372,8 +484,16 @@ mod tests {
 
     #[test]
     fn parse_gate_rejects_unknown_specs_and_missing_files() {
-        assert!(matches!(parse_gate("second", serde_json::json!({})), Ok(Gate::Second)));
-        for bad in ["first", "learned", "learned:/no/such/file.json", "record:/no/such/dir/x.jsonl"] {
+        assert!(matches!(
+            parse_gate("second", serde_json::json!({})),
+            Ok(Gate::Second)
+        ));
+        for bad in [
+            "first",
+            "learned",
+            "learned:/no/such/file.json",
+            "record:/no/such/dir/x.jsonl",
+        ] {
             assert!(parse_gate(bad, serde_json::json!({})).is_err(), "{bad}");
         }
     }

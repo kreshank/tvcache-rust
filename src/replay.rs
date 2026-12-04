@@ -311,7 +311,7 @@ pub async fn replay_bytes(
     mut policy: Option<Box<dyn CachePolicy>>,
     mut observer: Option<&mut dyn EvictionObserver>,
 ) -> io::Result<ReplayReport> {
-    if policy.is_none() && capacity % MIB != 0 {
+    if policy.is_none() && !capacity.is_multiple_of(MIB) {
         return Err(invalid("the original enforcer needs a whole-MiB budget"));
     }
     let capacity_mib =

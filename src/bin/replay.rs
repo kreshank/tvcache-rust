@@ -194,7 +194,7 @@ fn parse_capacity(text: &str) -> Result<u64, String> {
 /// Header value: an integer for whole MiB (as before), else fractional MiB.
 fn capacity_mib_json(bytes: u64) -> serde_json::Value {
     const MIB: u64 = 1024 * 1024;
-    if bytes % MIB == 0 {
+    if bytes.is_multiple_of(MIB) {
         (bytes / MIB).into()
     } else {
         (bytes as f64 / MIB as f64).into()
