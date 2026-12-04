@@ -2,8 +2,8 @@
 
 Short answer: on Terminal-Bench, admission helps a lot. Plain LRU fills the
 cache with commands that never run again and saves only 31-58% of the
-achievable tool time at small budgets. The learned filter in front of LRU
-raises that to 77-97%. At 5-25% budgets, the best policy on both traces is
+achievable tool time at 2-5% budgets. The learned filter in front of LRU
+raises that to 77-89% (and up to 97% at 25%). At 5-25% budgets, the best policy on both traces is
 one with the learned filter. This is the opposite of SQL (`../admission-sql/`).
 
 ## Setup
