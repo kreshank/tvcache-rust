@@ -90,7 +90,8 @@ a `tvcache-admission-v1` reuse classifier (rich features, logit output) scores
 at least its threshold; `record:FILE` always admits and writes a training row
 per decision. `tvcache_learn.admission` runs collect, train, tune and evaluate
 on a task split made by `tvcache_learn.split_trace`. Budgets are fractions of
-unique bytes, in KiB (`replay ... 512KiB`). Results: `results/admission-sql/`.
+unique bytes, in KiB (`replay ... 512KiB`). Results: `results/admission-sql/`
+(no gain) and `results/admission-tbench/` (large gain).
 
 ## Caveats
 

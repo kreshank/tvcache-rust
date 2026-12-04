@@ -86,8 +86,8 @@ with the shipped `false`.
 
 ## Not tested
 
-- Terminal-Bench traces (deeper trees, snapshots, larger entries). Admission
-  may matter more there. Rerun the same commands once they land.
+- Terminal-Bench: since tested, see `../admission-tbench/`. There admission
+  helps a lot, because 95% of entries are never requested again.
 - Other split seeds, and budgets below 2%.
 - Task-level features for the classifier.
 - Tuning against eviction policies other than LRU. The same tuned file was
