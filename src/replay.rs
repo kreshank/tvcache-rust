@@ -407,8 +407,22 @@ pub async fn replay_observed(
     policy: Option<Box<dyn CachePolicy>>,
     observer: Option<&mut dyn EvictionObserver>,
 ) -> io::Result<ReplayReport> {
+    replay_bytes(catalog, events, capacity_mib as u64 * MIB, policy, observer).await
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// `replay_observed` with the budget in bytes. The original enforcer works in
+/// whole MiB, so it rejects any other budget.
+pub async fn replay_bytes(
+    catalog: &TraceCatalog,
+    events: &[AccessRecord],
+    capacity: u64,
+    policy: Option<Box<dyn CachePolicy>>,
+    observer: Option<&mut dyn EvictionObserver>,
+) -> io::Result<ReplayReport> {
     replay_impl(
-        catalog, events, capacity_mib, policy, observer, ReplayBackend::CpuReference,
+        catalog, events, capacity, policy, observer, ReplayBackend::CpuReference,
         (None, false, 0),
     ).await
 }
@@ -433,6 +447,20 @@ pub async fn replay_mlp_with_gpu_budget(
     profile: bool,
     gpu_budget_bytes: Option<u64>,
 ) -> io::Result<ReplayReport> {
+    replay_mlp_bytes(catalog, events, capacity_mib as u64 * MIB, policy, backend, profile, gpu_budget_bytes)
+        .await
+}
+
+/// `replay_mlp_with_gpu_budget` with the budget in bytes.
+pub async fn replay_mlp_bytes(
+    catalog: &TraceCatalog,
+    events: &[AccessRecord],
+    capacity: u64,
+    policy: mlp::MlpPolicy,
+    backend: ReplayBackend,
+    profile: bool,
+    gpu_budget_bytes: Option<u64>,
+) -> io::Result<ReplayReport> {
     if gpu_budget_bytes.is_some() && !backend.is_gpu() {
         return Err(invalid("a GPU budget requires a GPU replay backend"));
     }
@@ -441,7 +469,7 @@ pub async fn replay_mlp_with_gpu_budget(
         .then(|| CompactCandidates::new(catalog, policy.model().clone(), backend, gpu_budget_bytes))
         .transpose()?;
     replay_impl(
-        catalog, events, capacity_mib, Some(Box::new(policy)), None, backend,
+        catalog, events, capacity, Some(Box::new(policy)), None, backend,
         (compact, profile || backend.is_gpu(), elapsed(started)),
     ).await
 }
@@ -449,19 +477,23 @@ pub async fn replay_mlp_with_gpu_budget(
 async fn replay_impl(
     catalog: &TraceCatalog,
     events: &[AccessRecord],
-    capacity_mib: u32,
+    capacity: u64,
     mut policy: Option<Box<dyn CachePolicy>>,
     mut observer: Option<&mut dyn EvictionObserver>,
     backend: ReplayBackend,
     (mut compact, profile, backend_setup_ns): (Option<CompactCandidates>, bool, u64),
 ) -> io::Result<ReplayReport> {
     let setup_started = Instant::now();
+    if policy.is_none() && capacity % MIB != 0 {
+        return Err(invalid("the original enforcer needs a whole-MiB budget"));
+    }
+    let capacity_mib =
+        u32::try_from(capacity / MIB).map_err(|_| invalid("budget too large for the enforcer"))?;
     let config = EvictionPolicyConfig::new(
         EvictionPolicyName::TtlAndWatermark,
         capacity_mib,
         capacity_mib,
     );
-    let capacity = capacity_mib as u64 * 1024 * 1024;
     let cache = Arc::new(Mutex::new(TVCache::new()));
     let mut residents: BTreeMap<EntryId, Resident> = BTreeMap::new();
     let mut used = 0u64;

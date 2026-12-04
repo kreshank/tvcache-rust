@@ -13,10 +13,10 @@ use tvcache::{
         synthetic::*,
         CachePolicy,
     },
-    replay::{replay, replay_mlp_with_gpu_budget, replay_observed, ReplayBackend, ReplayReport},
+    replay::{replay_bytes, replay_mlp_bytes, ReplayBackend, ReplayReport},
 };
 
-const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY_MIB [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--backend=cpu-reference|cpu-compact|gpu-upload|gpu-resident] [--gpu-budget-bytes=N] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
+const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY (N MiB or NKiB) [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--backend=cpu-reference|cpu-compact|gpu-upload|gpu-resident] [--gpu-budget-bytes=N] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -81,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--gpu-budget-bytes requires a GPU replay backend".into());
     }
     let dir = PathBuf::from(&args[0]);
-    let capacity: u32 = args[2].parse()?;
+    let capacity = parse_capacity(&args[2])?;
     let weights: LinearWeights = match args.get(3) {
         Some(path) if mode != "mlp" => serde_json::from_reader(File::open(path)?)?,
         _ => LinearWeights::default(),
@@ -110,13 +110,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let header = serde_json::json!({
             "trace": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
             "trace_dir": dir,
-            "capacity_mib": capacity,
+            "capacity_mib": capacity_mib_json(capacity),
             "behavior_policy": policy.name(),
         });
         let out = BufWriter::new(File::create(&path)?);
         let mut dump =
             CandidateDump::new(out, per_eviction, dump_seed, header)?.with_affected(dump_affected);
-        let report = replay_observed(&catalog, &events, capacity, Some(policy), Some(&mut dump)).await?;
+        let report = replay_bytes(&catalog, &events, capacity, Some(policy), Some(&mut dump)).await?;
         dump.into_inner().flush()?;
         write_decisions(decisions_dir.as_deref(), std::slice::from_ref(&report))?;
         serde_json::to_writer_pretty(io::stdout().lock(), &[report])?;
@@ -125,32 +125,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut reports = Vec::new();
     if matches!(mode, "original" | "both" | "all") {
-        reports.push(replay(&catalog, &events, capacity, None).await?);
+        reports.push(replay_bytes(&catalog, &events, capacity, None, None).await?);
     }
     if matches!(mode, "fifo" | "both" | "all") {
         reports.push(
-            replay(
+            replay_bytes(
                 &catalog,
                 &events,
                 capacity,
                 Some(Box::new(FifoPolicy::default())),
+                None,
             )
             .await?,
         );
     }
     if matches!(mode, "linear" | "all") {
-        reports.push(replay(&catalog, &events, capacity, Some(Box::new(linear))).await?);
+        reports.push(replay_bytes(&catalog, &events, capacity, Some(Box::new(linear)), None).await?);
     }
     if matches!(mode, "lru" | "all") {
-        reports.push(replay(&catalog, &events, capacity, Some(Box::new(ClassicPolicy::lru()))).await?);
+        reports.push(replay_bytes(&catalog, &events, capacity, Some(Box::new(ClassicPolicy::lru())), None).await?);
     }
     if matches!(mode, "lfu" | "all") {
-        reports.push(replay(&catalog, &events, capacity, Some(Box::new(ClassicPolicy::lfu()))).await?);
+        reports.push(replay_bytes(&catalog, &events, capacity, Some(Box::new(ClassicPolicy::lfu())), None).await?);
     }
     if mode == "mlp" {
         let mlp = MlpPolicy::from_json(BufReader::new(File::open(&args[3])?))?;
-        reports.push(replay_mlp_with_gpu_budget(&catalog, &events, capacity, mlp, backend,
-                                                profile, gpu_budget).await?);
+        reports.push(replay_mlp_bytes(&catalog, &events, capacity, mlp, backend,
+                                      profile, gpu_budget).await?);
     }
     write_decisions(decisions_dir.as_deref(), &reports)?;
     serde_json::to_writer_pretty(io::stdout().lock(), &reports)?;
@@ -172,4 +173,42 @@ fn write_decisions(dir: Option<&Path>, reports: &[ReplayReport]) -> io::Result<(
         file.flush()?;
     }
     Ok(())
+}
+
+/// `N` is MiB, `NKiB` is KiB; anything else is an error.
+fn parse_capacity(text: &str) -> Result<u64, String> {
+    let (digits, unit) = match text.strip_suffix("KiB") {
+        Some(digits) => (digits, 1024),
+        None => (text, 1024 * 1024),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bad capacity {text:?}: expected N (MiB) or NKiB"));
+    }
+    let n: u64 = digits.parse().map_err(|_| format!("capacity {text:?} too large"))?;
+    n.checked_mul(unit).ok_or_else(|| format!("capacity {text:?} too large"))
+}
+
+/// Header value: an integer for whole MiB (as before), else fractional MiB.
+fn capacity_mib_json(bytes: u64) -> serde_json::Value {
+    const MIB: u64 = 1024 * 1024;
+    if bytes % MIB == 0 {
+        (bytes / MIB).into()
+    } else {
+        (bytes as f64 / MIB as f64).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_capacity;
+
+    #[test]
+    fn capacity_accepts_mib_and_kib_only() {
+        assert_eq!(parse_capacity("3").unwrap(), 3 * 1024 * 1024);
+        assert_eq!(parse_capacity("512KiB").unwrap(), 512 * 1024);
+        assert_eq!(parse_capacity("0").unwrap(), 0);
+        for bad in ["12kb", "KiB", "-1", "1.5", ""] {
+            assert!(parse_capacity(bad).is_err(), "{bad} should be rejected");
+        }
+    }
 }
