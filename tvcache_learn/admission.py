@@ -147,6 +147,97 @@ def train(args):
     print(f"best val bce {best:.4f}; wrote {args.out}")
 
 
+THRESHOLDS = [round(0.1 * i, 1) for i in range(1, 10)]
+EVICTION = {
+    "lru": ("lru", None),
+    "lfu": ("lfu", None),
+    "lfu-persistent": ("linear", "configs/lfu-persistent.json"),
+    "small-belady": ("mlp", "results/learned-1g-val/models/small-belady.json"),
+}
+
+
+def tune(args):
+    import tempfile
+    splits, _ = load_split(args.split)
+    if len(splits["val"]) != 1:
+        raise SystemExit("tune expects exactly one val trace")
+    val = splits["val"][0]
+    budgets = budgets_kib(val, read_fractions(args.split))
+    models = sorted(args.models.glob("h*.json"))
+    if not models:
+        raise SystemExit(f"no h*.json models in {args.models}")
+    args.out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        jobs = [(f, kib, None, None) for f, kib in budgets.items()]
+        for model in models:
+            doc = json.loads(model.read_text())
+            for th in THRESHOLDS:
+                path = Path(tmp) / f"{model.stem}-t{th}.json"
+                path.write_text(json.dumps({**doc, "threshold": th}))
+                jobs += [(f, kib, path, th) for f, kib in budgets.items()]
+
+        def run(job):
+            f, kib, path, th = job
+            extra = [] if path is None else [f"--admission=learned:{path}"]
+            report, _ = run_replay(val, "lru", f"{kib}KiB", extra=extra)
+            return f, path, th, report["gross_tool_ms_saved"]
+
+        with ThreadPoolExecutor(args.workers) as pool:
+            results = list(pool.map(run, jobs))
+        for f, kib in budgets.items():
+            always = next(s for g, p, _, s in results if g == f and p is None)
+            f_path, f_th, f_saved = max(((p, th, s) for g, p, th, s in results if g == f and p is not None),
+                                        key=lambda r: (r[2], -r[1]))
+            (args.out / f"f{f}.json").write_text(f_path.read_text())
+            print(f"f={f:<5} {kib:>6} KiB  always {always / 1000:8.1f} s  best {f_path.stem} "
+                  f"{f_saved / 1000:8.1f} s", flush=True)
+
+
+def evaluate(args):
+    import csv
+    import tempfile
+    from .common import REPO
+    splits, _ = load_split(args.split)
+    fractions = read_fractions(args.split)
+    with tempfile.TemporaryDirectory() as tmp:
+        protected = Path(tmp) / "small-belady-protected.json"
+        doc = json.loads((REPO / EVICTION["small-belady"][1]).read_text())
+        protected.write_text(json.dumps({**doc, "protect_incoming": True}))
+        jobs = []
+        for trace in splits["test"]:
+            for f, kib in budgets_kib(trace, fractions).items():
+                for name, (mode, file) in EVICTION.items():
+                    for gate in ("always", "second", "learned"):
+                        jobs.append((trace, f, kib, name, mode, file, gate))
+                jobs.append((trace, f, kib, "small-belady-protected", "mlp", str(protected), "always"))
+
+        def run(job):
+            trace, f, kib, name, mode, file, gate = job
+            extra = {"always": [], "second": ["--admission=second"],
+                     "learned": [f"--admission=learned:{(args.tuned / f'f{f}.json').resolve()}"]}[gate]
+            report, _ = run_replay(trace, mode, f"{kib}KiB", model=file, extra=extra)
+            ceiling = json.loads((Path(trace) / "summary.json").read_text())["repeat_tool_time_ms"]
+            return {"trace": Path(trace).name, "fraction": f, "budget_kib": kib, "eviction": name,
+                    "admission": gate, "hit_rate": report["hit_rate"],
+                    "saved_fraction": report["gross_tool_ms_saved"] / ceiling if ceiling else None,
+                    "bypassed_by_policy": report["bypassed_by_policy"],
+                    "evicted_entries": report["evicted_entries"],
+                    "policy_us_per_request": report["policy_ns"] / report["requests"] / 1000}
+
+        with ThreadPoolExecutor(args.workers) as pool:
+            rows = list(pool.map(run, jobs))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with args.out.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    for row in rows:
+        print(f"f={row['fraction']:<5} {row['eviction']:<23} {row['admission']:<8} "
+              f"hit {row['hit_rate']:.3f}  saved {row['saved_fraction']:.3f}  "
+              f"bypassed {row['bypassed_by_policy']:>6}  {row['policy_us_per_request']:7.1f} us/req")
+    print(f"wrote {args.out}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -161,8 +252,18 @@ def main(argv=None):
     t.add_argument("--epochs", type=int, default=50)
     t.add_argument("--patience", type=int, default=5)
     t.add_argument("--seed", type=int, default=0)
+    u = sub.add_parser("tune")
+    u.add_argument("split", type=Path)
+    u.add_argument("models", type=Path)
+    u.add_argument("--out", type=Path, required=True)
+    u.add_argument("--workers", type=int, default=os.cpu_count())
+    e = sub.add_parser("evaluate")
+    e.add_argument("split", type=Path)
+    e.add_argument("--tuned", type=Path, required=True)
+    e.add_argument("--out", type=Path, required=True)
+    e.add_argument("--workers", type=int, default=os.cpu_count())
     args = parser.parse_args(argv)
-    {"collect": collect, "train": train}[args.command](args)
+    {"collect": collect, "train": train, "tune": tune, "evaluate": evaluate}[args.command](args)
 
 
 if __name__ == "__main__":
