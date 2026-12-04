@@ -1,4 +1,5 @@
 //! Storage-independent contracts. See docs/policy-contract.md for lifecycle rules.
+pub mod admission;
 pub mod classic;
 pub mod features;
 pub mod fifo;

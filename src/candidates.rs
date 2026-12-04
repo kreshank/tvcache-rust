@@ -112,15 +112,9 @@ impl<W: Write> EvictionObserver for CandidateDump<W> {
             if self.with_affected {
                 row["affected"] = c.affected.iter().map(|id| id.node_id.as_str()).collect::<Vec<_>>().into();
             }
-            // Features are written as shortest-form f32 (training runs in f32),
-            // which serde_json cannot do: it widens every number to f64.
             let mut line = row.to_string();
             line.pop();
-            let x: Vec<String> = features::rich(c, context)
-                .into_iter()
-                .map(|v| (v as f32).to_string())
-                .collect();
-            writeln!(self.out, "{line},\"x\":[{}]}}", x.join(","))?;
+            writeln!(self.out, "{line},\"x\":[{}]}}", features::f32_list(&features::rich(c, context)))?;
         }
         Ok(())
     }
