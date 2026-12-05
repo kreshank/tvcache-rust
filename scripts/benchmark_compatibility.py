@@ -18,9 +18,11 @@ sys.path.insert(0, str(ROOT))
 from tvcache_eval.__main__ import bytes_from_mib
 from tvcache_eval.evaluator import evaluate
 from tvcache_eval.policies import ReferencePolicy
-from tvcache_eval.trace import TraceError, load_trace, read_jsonl, read_manifest, trace_name
+from tvcache_eval.trace import TraceError, load_trace, read_json, read_jsonl, read_manifest, trace_name
 
 MIB = 1024**2
+MAX_CAPACITY_MIB = 2**32 - 1
+DEFAULT_CONFIG = ROOT / "configs/rollout-budgets.json"
 
 DATASETS = ("skysql_temp1", "terminalbench_easy_temp1", "terminalbench_medium_temp1")
 
@@ -29,6 +31,33 @@ def default_budgets(catalog_bytes):
     # Span pressure and full retention using logical entry bytes, not JSONL size.
     return sorted({0, *(max(1, math.ceil(catalog_bytes / (MIB * divisor)))
                         for divisor in (32, 8, 4, 2, 1))})
+
+
+def validate_budgets(budgets):
+    if not isinstance(budgets, list) or not budgets or any(
+        type(budget) is not int or not 0 <= budget <= MAX_CAPACITY_MIB for budget in budgets
+    ):
+        raise ValueError("budgets must be a nonempty list of nonnegative MiB integers fitting Rust's u32 capacity")
+    if len(set(budgets)) != len(budgets):
+        raise ValueError("duplicate budgets would overwrite decision logs")
+    return sorted(budgets)
+
+
+def load_budget_config(path):
+    workloads = read_json(path)
+    if not isinstance(workloads, dict):
+        raise ValueError(f"{path}: expected an object keyed by workload name")
+    for workload, settings in workloads.items():
+        if not isinstance(settings, dict) or settings.keys() - {"budgets_mib", "external_budget_mib"}:
+            raise ValueError(f"{path}: {workload} must specify budgets_mib and may specify external_budget_mib")
+        try:
+            settings["budgets_mib"] = validate_budgets(settings.get("budgets_mib"))
+        except ValueError as exc:
+            raise ValueError(f"{path}: {workload}: {exc}") from exc
+        external = settings.get("external_budget_mib")
+        if external is not None and (type(external) is not int or external < 0):
+            raise ValueError(f"{path}: {workload}: external_budget_mib must be a nonnegative integer or null")
+    return workloads
 
 
 def epoch_reference(trace):
@@ -90,19 +119,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "results/rollout-replay")
     parser.add_argument("--rollouts-root", type=Path, default=ROOT.parent / "tvcache-rollouts")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
+                        help="JSON file with per-workload cache and snapshot storage budgets")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--datasets", nargs="+", choices=DATASETS)
     selection.add_argument("--traces", nargs="+", type=Path, help="explicit replay directories")
     parser.add_argument("--external-budget-mib", type=bytes_from_mib,
-                        help="optional cap on external storage for snapshot-enabled references")
+                        help="override the external snapshot storage cap for all selected workloads")
     parser.add_argument("--budgets-mib", nargs="+", type=int,
                         help="override each selected workload's default capacity grid (integer MiB)")
     args = parser.parse_args()
-    if args.budgets_mib is not None:
-        if any(b < 0 or b > 2**32 - 1 for b in args.budgets_mib):
-            parser.error("budgets must be nonnegative MiB integers fitting Rust's u32 capacity argument")
-        if len(set(args.budgets_mib)) != len(args.budgets_mib):
-            parser.error("duplicate budgets would overwrite decision logs")
+    try:
+        config = load_budget_config(args.config.resolve())
+        if args.budgets_mib is not None:
+            args.budgets_mib = validate_budgets(args.budgets_mib)
+    except ValueError as exc:
+        parser.error(str(exc))
     paths = [path.resolve() for path in (args.traces or [
         args.rollouts_root / name / "replay" for name in (args.datasets or DATASETS)
     ])]
@@ -122,15 +154,22 @@ def main():
     (output / "epochs.csv").unlink(missing_ok=True)
     rows, epochs, validation = [], [], []
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    run = {"git_revision": revision, "budgets_mib": {}, "inputs": {},
+    run = {"git_revision": revision, "budget_config": str(args.config.resolve()),
+           "budgets_mib": {}, "inputs": {}, "external_snapshot_budget_bytes_by_workload": {},
            "costs": "trace runtimes and prices; default zero cache overheads and storage prices",
            "external_snapshot_budget_bytes": args.external_budget_mib}
     for path in paths:
         trace = load_trace(path)
         dataset = trace.name
-        budgets = sorted(args.budgets_mib) if args.budgets_mib is not None else default_budgets(
-            trace.validation["unique_cache_entry_bytes"])
+        settings = config.get(dataset, {})
+        budgets = args.budgets_mib or settings.get("budgets_mib")
+        if budgets is None:
+            budgets = default_budgets(trace.validation["unique_cache_entry_bytes"])
+        external_budget = args.external_budget_mib
+        if external_budget is None and settings.get("external_budget_mib") is not None:
+            external_budget = settings["external_budget_mib"] * MIB
         run["budgets_mib"][dataset] = budgets
+        run["external_snapshot_budget_bytes_by_workload"][dataset] = external_budget
         run["inputs"][dataset] = {"trace_directory": str(path), "manifest": trace.manifest}
         dump(output / "run.json", run)
         validation.append({"workload": dataset, **trace.validation})
@@ -173,7 +212,7 @@ def main():
                 for name in ("none", "lru", "lfu"):
                     scored = evaluate(trace, memory_budget_bytes=mib * MIB,
                                       policy=ReferencePolicy(name, snapshots=snapshots),
-                                      external_budget_bytes=args.external_budget_mib if snapshots else None)
+                                      external_budget_bytes=external_budget if snapshots else None)
                     metrics = scored["metrics"]
                     if name == "none" or mib == 0:
                         assert metrics["hits"] == metrics["peak_memory_bytes"] == 0

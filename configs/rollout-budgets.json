@@ -1,0 +1,14 @@
+{
+  "skysql_temp1": {
+    "budgets_mib": [0, 4, 8, 16, 33],
+    "external_budget_mib": 0
+  },
+  "terminalbench_easy_temp1": {
+    "budgets_mib": [0, 2, 4, 8, 33],
+    "external_budget_mib": null
+  },
+  "terminalbench_medium_temp1": {
+    "budgets_mib": [0, 4, 8, 16, 33],
+    "external_budget_mib": null
+  }
+}

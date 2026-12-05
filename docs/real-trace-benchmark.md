@@ -34,14 +34,29 @@ python3 scripts/plots/plots_all.py
 
 The sweep starts every policy/budget run with an empty cache. It compares the
 Rust policies with independent Python scoring of their decisions and includes
-Python no-cache/LRU/LFU references with values and optional snapshots. The
-default budget grid includes 0 MiB and roughly 1/32, 1/8, 1/4, 1/2, and the
-whole unique-entry catalog, each rounded up to integer MiB. Use
-`--budgets-mib 0 2 8 32 64` to choose explicit budgets. Select one or more
-captures with `--datasets`, or supply replay directories with `--traces`.
-Use `--external-budget-mib` to cap snapshot storage separately from cache
-memory. With no cap, Python snapshot policies can retain the measured
-filesystem deltas as long as their handles fit in cache memory.
+Python no-cache/LRU/LFU references with values and optional snapshots.
+
+[The default budget config](../configs/rollout-budgets.json) keeps the 0 and
+33 MiB controls and adds three pressure points per workload. Those points
+span roughly one-eighth to one-half of the catalog's logical cache-entry bytes.
+
+| Workload | Tool-cache budgets (MiB) |
+| --- | --- |
+| SkyRL-SQL | 0, 4, 8, 16, 33 |
+| Terminal-Bench Easy | 0, 2, 4, 8, 33 |
+| Terminal-Bench Medium | 0, 4, 8, 16, 33 |
+
+Pass `--config FILE` to use another JSON mapping keyed by workload name.
+An unlisted workload uses zero and approximately 1/32, 1/8, 1/4, 1/2, and all
+of its catalog, rounded up to MiB. Select captures with `--datasets` or pass
+replay directories with `--traces`. The `--budgets-mib` flag overrides the
+cache grid for every selected workload.
+
+Each workload can also set `external_budget_mib` to cap snapshot storage
+separately from cache memory. The default config sets zero for read-only
+SkyRL-SQL and leaves Terminal-Bench uncapped. Use `--external-budget-mib` to
+override those settings for a run. Resolved cache and external storage budgets
+are recorded per workload in `run.json`.
 
 Results go to `results/rollout-replay` by default. `summary.csv` covers
 capacity, hit rates, evictions, and modeled tool time. `epochs.csv` compares
