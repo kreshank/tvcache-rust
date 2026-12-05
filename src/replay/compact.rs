@@ -6,6 +6,8 @@ use crate::policy::{
     mlp::{MlpModel, Output},
 };
 use std::collections::HashMap;
+#[cfg(feature = "cuda-replay")]
+use super::cuda::{Gpu, Update};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -31,10 +33,17 @@ pub(super) struct CompactCandidates {
     ranks: HashMap<EntryId, u64>,
     slots: HashMap<u64, usize>,
     rows: Vec<CandidateRow>,
+    #[cfg(feature = "cuda-replay")]
+    gpu: Option<Gpu>,
+    #[cfg(feature = "cuda-replay")]
+    dirty: Option<BTreeSet<usize>>,
+    #[cfg(feature = "cuda-replay")]
+    updates: Vec<Update>,
+    pub gpu_error: Option<String>,
 }
 
 impl CompactCandidates {
-    pub fn new(catalog: &TraceCatalog, model: MlpModel) -> io::Result<Self> {
+    pub fn new(catalog: &TraceCatalog, model: MlpModel, backend: ReplayBackend) -> io::Result<Self> {
         if model.features != FeatureSet::Basic
             || model.output != Output::Score
             || model.protect_incoming
@@ -42,9 +51,24 @@ impl CompactCandidates {
         {
             return Err(invalid("compact replay requires a basic, uncapped score MLP without incoming-entry protection"));
         }
+        #[cfg(not(feature = "cuda-replay"))]
+        if backend.is_gpu() {
+            return Err(invalid("build replay with --features cuda-replay to select a GPU backend"));
+        }
+        #[cfg(feature = "cuda-replay")]
+        let gpu = backend.is_gpu().then(|| Gpu::new(&model)).transpose()?;
         let ids = catalog.sorted_ids();
         let ranks = ids.iter().enumerate().map(|(i, id)| (id.clone(), i as u64)).collect();
-        Ok(Self { model, ids, ranks, slots: HashMap::new(), rows: Vec::new() })
+        Ok(Self {
+            model, ids, ranks, slots: HashMap::new(), rows: Vec::new(),
+            #[cfg(feature = "cuda-replay")]
+            gpu,
+            #[cfg(feature = "cuda-replay")]
+            dirty: (backend == ReplayBackend::GpuResident).then(BTreeSet::new),
+            #[cfg(feature = "cuda-replay")]
+            updates: Vec::new(),
+            gpu_error: None,
+        })
     }
 
     pub fn refresh(
@@ -80,6 +104,10 @@ impl CompactCandidates {
         } else {
             self.rows[slot] = row;
         }
+        #[cfg(feature = "cuda-replay")]
+        if let Some(dirty) = &mut self.dirty {
+            dirty.insert(slot);
+        }
     }
 
     pub fn remove(&mut self, id: &EntryId) {
@@ -87,6 +115,10 @@ impl CompactCandidates {
         self.rows.swap_remove(slot);
         if let Some(moved) = self.rows.get(slot) {
             self.slots.insert(moved.rank, slot);
+            #[cfg(feature = "cuda-replay")]
+            if let Some(dirty) = &mut self.dirty {
+                dirty.insert(slot);
+            }
         }
     }
 
@@ -94,10 +126,30 @@ impl CompactCandidates {
         self.rows.len()
     }
 
-    pub fn choose(&self, event: u64) -> Option<&EntryId> {
+    pub fn choose(&mut self, event: u64) -> Option<(&EntryId, Option<GpuTiming>)> {
+        #[cfg(feature = "cuda-replay")]
+        if let Some(gpu) = &mut self.gpu {
+            let updates = self.dirty.as_mut().map(|dirty| {
+                self.updates.clear();
+                self.updates.extend(dirty.iter().filter_map(|&slot| {
+                    self.rows.get(slot).map(|&row| Update { slot: slot as u64, row })
+                }));
+                dirty.clear();
+                self.updates.as_slice()
+            });
+            match gpu.choose(&self.rows, updates, event) {
+                Ok((rank, timing)) if self.slots.contains_key(&rank) => {
+                    return Some((&self.ids[rank as usize], Some(timing)));
+                }
+                Ok(_) => self.gpu_error = Some("CUDA selected a nonresident rank".into()),
+                Err(error) => self.gpu_error = Some(error.to_string()),
+            }
+            self.gpu = None;
+            self.dirty = None;
+        }
         self.rows.iter()
             .map(|row| (row.score(&self.model, event), row.rank))
             .min_by(|(a, rank_a), (b, rank_b)| a.total_cmp(b).then_with(|| rank_a.cmp(rank_b)))
-            .map(|(_, rank)| &self.ids[rank as usize])
+            .map(|(_, rank)| (&self.ids[rank as usize], None))
     }
 }

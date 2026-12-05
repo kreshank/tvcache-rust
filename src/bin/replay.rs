@@ -13,10 +13,10 @@ use tvcache::{
         synthetic::*,
         CachePolicy,
     },
-    replay::{replay, replay_mlp, replay_observed, ReplayReport},
+    replay::{replay, replay_mlp, replay_observed, ReplayBackend, ReplayReport},
 };
 
-const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY_MIB [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--backend=cpu-reference|cpu-compact] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
+const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY_MIB [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--backend=cpu-reference|cpu-compact|gpu-upload|gpu-resident] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -64,9 +64,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if dump_path.is_some() && matches!(mode, "original" | "both" | "all") {
         return Err("--dump-candidates needs exactly one non-original policy".into());
     }
-    if !matches!(backend.as_str(), "cpu-reference" | "cpu-compact")
-        || ((profile || backend != "cpu-reference") && (mode != "mlp" || dump_path.is_some()))
-    {
+    let backend = match backend.as_str() {
+        "cpu-reference" => ReplayBackend::CpuReference,
+        "cpu-compact" => ReplayBackend::CpuCompact,
+        "gpu-upload" => ReplayBackend::GpuUpload,
+        "gpu-resident" => ReplayBackend::GpuResident,
+        _ => return Err(format!("unknown replay backend: {backend}").into()),
+    };
+    if (profile || backend != ReplayBackend::CpuReference) && (mode != "mlp" || dump_path.is_some()) {
         return Err("--backend and --profile require MLP replay without candidate dumps".into());
     }
     let dir = PathBuf::from(&args[0]);
@@ -138,7 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if mode == "mlp" {
         let mlp = MlpPolicy::from_json(BufReader::new(File::open(&args[3])?))?;
-        reports.push(replay_mlp(&catalog, &events, capacity, mlp, backend == "cpu-compact", profile).await?);
+        reports.push(replay_mlp(&catalog, &events, capacity, mlp, backend, profile).await?);
     }
     write_decisions(decisions_dir.as_deref(), &reports)?;
     serde_json::to_writer_pretty(io::stdout().lock(), &reports)?;

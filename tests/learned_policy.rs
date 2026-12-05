@@ -8,7 +8,7 @@ use tvcache::{
         mlp::{Activation, Layer, MlpModel, MlpPolicy, Output, FORMAT},
         synthetic::*,
     },
-    replay::{check_decisions, replay, replay_mlp, replay_observed},
+    replay::{check_decisions, replay, replay_mlp, replay_observed, ReplayBackend},
 };
 
 fn trace(name: &str) -> (TraceCatalog, Vec<AccessRecord>) {
@@ -183,12 +183,12 @@ async fn compact_replay_matches_reference_with_subtrees_and_equal_scores() {
         inverse_size: 0.0, depth: 0.0, branching: 0.0, subtree_frequency: 0.0,
         subtree_recency: 0.0,
     }] {
-        let run = |compact| replay_mlp(
+        let run = |backend| replay_mlp(
             &catalog, &events, 1, MlpPolicy::new(linear_as_mlp(&weights)).unwrap(),
-            compact, true,
+            backend, true,
         );
-        let reference = run(false).await.unwrap();
-        let compact = run(true).await.unwrap();
+        let reference = run(ReplayBackend::CpuReference).await.unwrap();
+        let compact = run(ReplayBackend::CpuCompact).await.unwrap();
         check_decisions(&compact, &catalog, &events).unwrap();
         assert!(reference.evicted_entries > 0);
         assert_eq!(reference.decisions, compact.decisions);

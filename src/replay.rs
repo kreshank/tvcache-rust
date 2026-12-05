@@ -1,5 +1,7 @@
 //! Result-only replay using the actual server graph and original enforcer.
 mod compact;
+#[cfg(feature = "cuda-replay")]
+mod cuda;
 
 use compact::CompactCandidates;
 use crate::{
@@ -62,6 +64,29 @@ pub struct ReplayReport {
     pub decisions: Vec<DecisionRecord>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayBackend {
+    CpuReference,
+    CpuCompact,
+    GpuUpload,
+    GpuResident,
+}
+
+impl ReplayBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CpuReference => "cpu-reference",
+            Self::CpuCompact => "cpu-compact",
+            Self::GpuUpload => "gpu-upload",
+            Self::GpuResident => "gpu-resident",
+        }
+    }
+
+    fn is_gpu(self) -> bool {
+        matches!(self, Self::GpuUpload | Self::GpuResident)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ReplayProfile {
     pub backend: &'static str,
@@ -69,6 +94,8 @@ pub struct ReplayProfile {
     pub admission_wall_ns: u64,
     pub metadata_wall_ns: u64,
     pub metadata_rows_refreshed: u64,
+    pub gpu_fallbacks: u64,
+    pub gpu_error: Option<String>,
     pub evictions: Vec<EvictionTiming>,
 }
 
@@ -81,6 +108,20 @@ pub struct EvictionTiming {
     pub selection_ns: u64,
     pub removal_ns: u64,
     pub total_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuTiming>,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Serialize)]
+pub struct GpuTiming {
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub pack_ns: u64,
+    pub wait_ns: u64,
+    pub upload_ms: f64,
+    pub kernel_ms: f64,
+    pub download_ms: f64,
 }
 
 fn elapsed(start: Instant) -> u64 {
@@ -363,7 +404,10 @@ pub async fn replay_observed(
     policy: Option<Box<dyn CachePolicy>>,
     observer: Option<&mut dyn EvictionObserver>,
 ) -> io::Result<ReplayReport> {
-    replay_impl(catalog, events, capacity_mib, policy, observer, None, false).await
+    replay_impl(
+        catalog, events, capacity_mib, policy, observer, ReplayBackend::CpuReference,
+        (None, false, 0),
+    ).await
 }
 
 pub async fn replay_mlp(
@@ -371,11 +415,17 @@ pub async fn replay_mlp(
     events: &[AccessRecord],
     capacity_mib: u32,
     policy: mlp::MlpPolicy,
-    compact: bool,
+    backend: ReplayBackend,
     profile: bool,
 ) -> io::Result<ReplayReport> {
-    let compact = compact.then(|| policy.model().clone());
-    replay_impl(catalog, events, capacity_mib, Some(Box::new(policy)), None, compact, profile).await
+    let started = Instant::now();
+    let compact = (backend != ReplayBackend::CpuReference)
+        .then(|| CompactCandidates::new(catalog, policy.model().clone(), backend))
+        .transpose()?;
+    replay_impl(
+        catalog, events, capacity_mib, Some(Box::new(policy)), None, backend,
+        (compact, profile || backend.is_gpu(), elapsed(started)),
+    ).await
 }
 
 async fn replay_impl(
@@ -384,11 +434,10 @@ async fn replay_impl(
     capacity_mib: u32,
     mut policy: Option<Box<dyn CachePolicy>>,
     mut observer: Option<&mut dyn EvictionObserver>,
-    compact_model: Option<mlp::MlpModel>,
-    profile: bool,
+    backend: ReplayBackend,
+    (mut compact, profile, backend_setup_ns): (Option<CompactCandidates>, bool, u64),
 ) -> io::Result<ReplayReport> {
     let setup_started = Instant::now();
-    let mut compact = compact_model.map(|model| CompactCandidates::new(catalog, model)).transpose()?;
     let config = EvictionPolicyConfig::new(
         EvictionPolicyName::TtlAndWatermark,
         capacity_mib,
@@ -429,11 +478,13 @@ async fn replay_impl(
         apply_eviction_wall_ns: 0,
         original_enforcer_wall_ns: 0,
         profile: profile.then(|| ReplayProfile {
-            backend: if compact.is_some() { "cpu-compact" } else { "cpu-reference" },
-            setup_wall_ns: elapsed(setup_started),
+            backend: backend.name(),
+            setup_wall_ns: backend_setup_ns + elapsed(setup_started),
             admission_wall_ns: 0,
             metadata_wall_ns: 0,
             metadata_rows_refreshed: 0,
+            gpu_fallbacks: 0,
+            gpu_error: None,
             evictions: Vec::new(),
         }),
         decisions: Vec::new(),
@@ -602,16 +653,16 @@ async fn replay_impl(
             while used > capacity {
                 let decision_started = report.profile.as_ref().map(|_| Instant::now());
                 let selection_before = report.policy_ns;
-                let (root, candidate_count, preparation_ns) = if let Some(rows) = &mut compact {
-                    let id = timed(&mut report, || rows.choose(access.event_index))
+                let (root, candidate_count, preparation_ns, gpu) = if let Some(rows) = &mut compact {
+                    let (id, gpu) = timed(&mut report, || rows.choose(access.event_index))
                         .ok_or_else(|| invalid("compact scorer found no victim"))?;
-                    (&residents[id], rows.len(), 0)
+                    (&residents[id], rows.len(), 0, gpu)
                 } else {
                     let (id, count, preparation) = select_reference(
                         &residents, &history, &entry, &context(used), p.as_mut(),
                         &mut observer, &mut report,
                     )?;
-                    (&residents[&id], count, preparation)
+                    (&residents[&id], count, preparation, None)
                 };
                 let selection_ns = report.policy_ns - selection_before;
                 let candidates_scored = p.candidates_scored(candidate_count);
@@ -659,6 +710,9 @@ async fn replay_impl(
                 }
                 report.evicted_entries += affected.len() as u64;
                 if let (Some(profile), Some(started)) = (&mut report.profile, decision_started) {
+                    if backend.is_gpu() && gpu.is_none() {
+                        profile.gpu_fallbacks += 1;
+                    }
                     profile.evictions.push(EvictionTiming {
                         victim: root.id,
                         candidate_count,
@@ -667,6 +721,7 @@ async fn replay_impl(
                         selection_ns,
                         removal_ns: elapsed(apply_started),
                         total_ns: elapsed(started),
+                        gpu,
                     });
                 }
             }
@@ -728,6 +783,9 @@ async fn replay_impl(
         report.peak_bytes_after_enforcement = report.peak_bytes_after_enforcement.max(used);
     }
     report.replay_wall_ns = started.elapsed().as_nanos() as u64;
+    if let (Some(profile), Some(rows)) = (&mut report.profile, compact) {
+        profile.gpu_error = rows.gpu_error;
+    }
     report.final_bytes = used;
     report.hit_rate = if report.requests == 0 {
         0.0

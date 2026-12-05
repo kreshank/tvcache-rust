@@ -11,15 +11,16 @@ from benchmark_compatibility import DEFAULT_CONFIG, ROOT, default_budgets, load_
 from tvcache_eval.trace import load_trace
 
 CPU_BACKENDS = ("cpu-reference", "cpu-compact")
+BACKENDS = (*CPU_BACKENDS, "gpu-upload", "gpu-resident")
 DEFAULT_MODEL = ROOT / "results/learned-1g-val/models/small-belady.json"
 
 
 def signature(report, path):
     digest = hashlib.sha256()
-    for file in sorted(path.glob("*.decisions.jsonl")):
-        with file.open("rb") as decisions:
-            for chunk in iter(lambda: decisions.read(1 << 20), b""):
-                digest.update(chunk)
+    file, = path.glob("*.decisions.jsonl")
+    with file.open("rb") as decisions:
+        for chunk in iter(lambda: decisions.read(1 << 20), b""):
+            digest.update(chunk)
     return digest.hexdigest(), [sample["victim"] for sample in report["profile"]["evictions"]]
 
 
@@ -33,7 +34,7 @@ def main():
     parser.add_argument("--budgets-mib", type=int, nargs="+")
     parser.add_argument("--limit-events", type=int)
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--backends", nargs="+", choices=CPU_BACKENDS, default=CPU_BACKENDS)
+    parser.add_argument("--backends", nargs="+", choices=BACKENDS, default=CPU_BACKENDS)
     args = parser.parse_args()
     if args.repeats < 1 or (args.limit_events is not None and args.limit_events < 1):
         parser.error("repeats and event limit must be positive")
@@ -64,6 +65,8 @@ def main():
                         report, = json.loads(subprocess.check_output(cmd))
                         if report["profile"]["backend"] != backend:
                             raise ValueError(f"expected backend {backend}")
+                        if report["profile"]["gpu_fallbacks"]:
+                            raise ValueError(f'{backend} used CPU fallback: {report["profile"]["gpu_error"]}')
                         checksum, victims = signature(report, Path(tmp))
                     group.append((backend, checksum, victims, report))
                 expected = next((checksum, victims) for backend, checksum, victims, _ in group

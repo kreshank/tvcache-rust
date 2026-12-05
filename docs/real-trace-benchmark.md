@@ -213,3 +213,35 @@ The driver checks the complete decision log and victim sequence against CPU
 reference. Use the 33 MiB run as the no-eviction control. Use smaller budgets
 to select cases with enough evictions for latency percentiles. To bound a
 pilot run, use `--limit-events` and verify that the prefix still creates pressure.
+
+### Measure CPU/GPU transfers on one GPU
+
+Build with an NVIDIA CUDA toolkit and run on a GPU allocation. The optional
+feature defaults to A100 (`CUDA_ARCH=sm_80`). Set `NVCC` to select a toolkit
+compiler and `CUDA_ARCH` to target another GPU.
+
+```sh
+cargo build --release --bin replay --features cuda-replay
+python3 scripts/benchmark_hierarchy.py \
+  --traces ../tvcache-rollouts/skysql_temp1/replay \
+  --budgets-mib 1 33 --limit-events 8000 --repeats 2 \
+  --backends cpu-reference cpu-compact gpu-upload gpu-resident \
+  --output results/hierarchy-a100/benchmark.json
+```
+
+The comparison uses a basic, uncapped score MLP without incoming-entry
+protection. CUDA supports ReLU and identity layers, with up to eight layers
+of width 64. The CPU keeps authoritative candidate state and applies
+removals. Both GPU modes upload model parameters once. Full-upload copies
+all current candidate rows per eviction. Resident mode keeps those rows
+in GPU memory and transfers changed slots, including removals that move
+another slot. Only the victim rank returns to the host.
+
+CUDA events measure host-to-device copies, device work (including delta
+application and victim reduction), and device-to-host copies on one stream.
+Host timing also captures packing, synchronization wait, and end-to-end
+eviction. Synchronization wait overlaps the measured device phases. Startup,
+including the initial weights upload, is in the setup timing. Device
+allocation or growth during replay is included in host selection time.
+The direct runner records CPU fallback after a GPU failure. The benchmark
+rejects fallback runs and requires decision parity for each cell.
