@@ -192,3 +192,24 @@ callback wall time, candidate construction and application time, and the
 original enforcer's combined time separately. Use the same budget and trace for
 each policy. Run an additional live stateful workload to measure sandbox
 memory and snapshot, fork, and restore costs.
+
+## Measure eviction execution time
+
+Use the same basic score MLP for both replay backends. Compact replay maintains
+candidate inputs on access, insertion, and removal. It still computes recency
+at selection time. Separate setup, metadata maintenance, candidate building,
+selection, and removal from trace-estimated tool savings.
+
+```sh
+cargo build --release --bin replay
+python3 scripts/benchmark_hierarchy.py \
+  --traces ../tvcache-rollouts/terminalbench_easy_temp1/replay \
+  --budgets-mib 2 33 --output results/hierarchy-cpu/benchmark.json
+python3 scripts/plots/plots_hierarchy.py results/hierarchy-cpu/benchmark.json \
+  --output results/hierarchy-cpu/plots
+```
+
+The driver checks the complete decision log and victim sequence against CPU
+reference. Use the 33 MiB run as the no-eviction control. Use smaller budgets
+to select cases with enough evictions for latency percentiles. To bound a
+pilot run, use `--limit-events` and verify that the prefix still creates pressure.
