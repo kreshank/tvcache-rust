@@ -89,13 +89,18 @@ def summarize(runs):
 
 
 def plot_comparison(workload, rows, output):
-    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
     runtime, latency, transfer, device = axes.flat
+    tested_budgets = sorted({row["budget_mib"] for row in rows})
+    positive_budgets = [budget for budget in tested_budgets if budget > 0]
+    eviction_budgets = {row["budget_mib"] for row in rows if row["eviction_samples"]}
     for backend in dict.fromkeys(row["backend"] for row in rows):
-        group = [row for row in rows if row["backend"] == backend]
+        group = sorted((row for row in rows if row["backend"] == backend),
+                       key=lambda row: row["budget_mib"])
         budgets = [row["budget_mib"] for row in group]
         runtime.plot(budgets, [row["replay_ms"] for row in group], "o-", label=backend)
-        latency.plot(budgets, [row["eviction_p95_us"] for row in group], "o-", label=backend)
+        if any(row["eviction_samples"] for row in group):
+            latency.plot(budgets, [row["eviction_p95_us"] for row in group], "o-", label=backend)
         if backend.startswith("gpu-"):
             transfer.plot(budgets, [row["upload_bytes"] / (1024 ** 2) for row in group],
                           "o-", label=backend)
@@ -103,15 +108,27 @@ def plot_comparison(workload, rows, output):
                                          ("download_ms", "D2H", ":")):
                 device.plot(budgets, [row[field] for row in group], "o" + style,
                             label=f"{backend} · {label}")
+    if tested_budgets[0] > 0:
+        runtime.set_xscale("log", base=2)
+    elif positive_budgets:
+        runtime.set_xscale("symlog", base=2, linthresh=positive_budgets[0])
+    runtime.set_xticks(tested_budgets, labels=[str(budget) for budget in tested_budgets])
+    runtime.minorticks_off()
     for ax, ylabel in zip(axes.flat, ("Replay loop (ms)", "Eviction p95 (µs)",
                                      "Host-to-device payload (MiB)", "CUDA stream time (ms)")):
+        ax.tick_params(axis="x", labelbottom=True)
         ax.set_xlabel("Tool-cache budget (MiB)")
         ax.set_ylabel(ylabel)
         ax.grid(alpha=.2)
         if ax.lines:
             ax.legend(fontsize=8)
         else:
-            ax.text(.5, .5, "No GPU runs", transform=ax.transAxes, ha="center")
+            message = "No evictions" if ax is latency else "No GPU runs"
+            ax.text(.5, .5, message, transform=ax.transAxes, ha="center")
+    if eviction_budgets and eviction_budgets != set(tested_budgets):
+        empty_budgets = ", ".join(str(budget) for budget in tested_budgets
+                                  if budget not in eviction_budgets)
+        latency.set_title(f"No evictions at {empty_budgets} MiB", fontsize=9)
     fig.suptitle(f"Replay backend comparison · {workload}")
     fig.tight_layout()
     fig.savefig(output / f"{workload}-comparison.png", dpi=160)

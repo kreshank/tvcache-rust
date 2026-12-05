@@ -7,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 
 from common import (ORIGINAL, Run, num, read_csv, select_budget, eviction_cells,
                     capacity_axis, zero_capacity_control, aggregate_seeds, seed_errors,
@@ -249,17 +251,27 @@ class HierarchyPlotTests(unittest.TestCase):
                 profile=dict(backend=backend, setup_wall_ns=50, metadata_wall_ns=100,
                              evictions=samples)))
 
-        runs = [run(backend, budget) for budget in (1, 33)
+        budgets = [1, 2, 4, 8, 16, 32]
+        runs = [run(backend, budget) for budget in budgets
                 for backend in ("cpu-reference", "cpu-compact", "gpu-upload", "gpu-resident")]
         rows = {(row["backend"], row["budget_mib"]): row for row in summarize(runs)}
         self.assertEqual(rows["gpu-resident", 1]["upload_bytes"], 96)
         self.assertEqual(rows["cpu-compact", 1]["eviction_p99_us"], 2)
         self.assertIsNone(rows["cpu-compact", 1]["upload_bytes"])
-        self.assertIsNone(rows["gpu-resident", 33]["eviction_p95_us"])
-        self.assertEqual(rows["gpu-resident", 33]["upload_bytes"], 0)
+        self.assertIsNone(rows["gpu-resident", 32]["eviction_p95_us"])
+        self.assertEqual(rows["gpu-resident", 32]["upload_bytes"], 0)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            write_plots({"runs": runs}, output)
+            with patch.object(Figure, "savefig", autospec=True, side_effect=Figure.savefig) as save:
+                write_plots({"runs": runs}, output)
+            comparison, _ = next(call.args for call in save.call_args_list
+                                 if call.args[1].name == "test-comparison.png")
+            for axis in comparison.axes:
+                self.assertEqual(axis.get_xscale(), "log")
+                self.assertEqual(list(axis.get_xticks()), budgets)
+                self.assertEqual([tick.get_text() for tick in axis.get_xticklabels()],
+                                 [str(budget) for budget in budgets])
+            self.assertIn("No evictions at 2, 4, 8, 16, 32 MiB", comparison.axes[1].get_title())
             self.assertEqual({f.name for f in output.iterdir()},
                              {"summary.csv", "test-comparison.png", "test-phases.png"})
 
