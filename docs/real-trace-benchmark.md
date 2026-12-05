@@ -1,5 +1,76 @@
 # Real workload trace benchmarks
 
+## Refresh the complete replay report
+
+Run `scripts/refresh_tvcache.py` from the repository with Python 3.10 or newer
+and matplotlib. Edit `WORKLOADS` and `SNAPSHOTS` at the top of the script to set
+your defaults. The default sweep uses 512, 1024, and 2048 MiB for each of the
+three captured workloads and runs all seven policy configurations. It reads all
+available trace events and carries cache state across epochs. A shared limit
+charges both result entries and retained snapshots. Set `--no-snapshots` for
+result-only replay. Read-only SQL has no snapshot candidates in either mode.
+
+```sh
+cargo build --release --bin replay
+python3 scripts/refresh_tvcache.py \
+  --rollouts ../tvcache-rollouts \
+  --model results/learned-1g-val/models/small-belady.json \
+  --output results/tvcache-refresh
+```
+
+Use `--workload terminalbench_easy_temp1:512,1024` to select a workload and
+override its MiB limits. Repeat `--workload` to select several workloads.
+`--replay` accepts a prebuilt binary and `--limit-events` is available for
+short smoke tests. `--archive` embeds a previously generated standalone HTML
+report in an expandable section. To keep the already compiled gallery, pass
+`--archive results/tvcache-report.html` when it is available.
+
+The refresh writes the checked benchmark data to `benchmark.json` and CSVs,
+one PNG and PDF per figure, one-sentence plot analyses, and a self-contained
+`report.html`. Plots are organized in `scripts/tvcache_report/plots/` by policy
+outcome, storage, and hardware. Regenerate only the desired groups or named
+plots from saved data.
+
+```sh
+python3 scripts/refresh_tvcache.py --list-plots
+python3 scripts/refresh_tvcache.py --plots-only --plots phases footprint ratios
+python3 scripts/refresh_tvcache.py --plots-only --serve --port 8765
+```
+
+The server binds to `127.0.0.1`. Forward the port with
+`ssh -L 8765:127.0.0.1:8765 YOUR_SSH_HOST` and open
+`http://127.0.0.1:8765/report.html` in your browser.
+
+### Sweep CPU/cache and GPU budget ratios
+
+The default hardware mode measures the two CPU replay backends and adds CUDA
+when a GPU is assigned. On a GPU allocation, build with `--features cuda-replay`
+and select `--hardware cuda` to require CUDA results. The default ratios are
+0%, 0.005%, 0.025%, and 0.1%, with an uncapped CUDA control. Supply
+`--gpu-percent 0 0.005 0.025 0.1` to override them. For example, at a 1 GiB
+logical cache budget, 0.025% permits about 262 KiB of GPU scorer buffers.
+
+The Rust runner accepts the resulting hard limit as `--gpu-budget-bytes=N`.
+The limit includes model weights, candidate rows, queued metadata updates,
+reduction and result buffers, and the temporary overlap when replacing a
+device buffer. It excludes CUDA context memory and host staging. The GPU copy
+holds scoring metadata, while the logical denominator also counts any external
+snapshots. A decision that cannot fit the GPU cap runs on the compact CPU path.
+The resident backend retains pending changes so it can resume GPU scoring
+when the candidate table fits. The report plots cap fallbacks, device-buffer
+peaks, eviction latency, and speedup. It validates decisions and rejects
+unexpected CUDA fallbacks.
+
+For the hardware comparisons, use a basic, uncapped score MLP without
+incoming-entry protection. Cache lookup and GPU idle time require live runs.
+Supply a measured CSV with `--plots-only --plots live --live-csv PATH` to add
+those figures to the saved replay report. CSV rows identify a `workload`,
+`cache_budget_mib`, and `baseline`. Optional measurements are
+`lookup_hit_p95_us`, `lookup_miss_p95_us`, `gpu_idle_pct`,
+`rollouts_per_gpu_hour`, `peak_rss_mib`, and `peak_hbm_mib`. Leave unavailable
+measurements blank. Each row's workload and budget must already be in the
+saved replay data.
+
 The workload harness records model turns and ordered tool calls. For an offline
 policy comparison, run capture with the live cache disabled so each tool call
 has a directly measured execution cost. Reuse one exported trace across

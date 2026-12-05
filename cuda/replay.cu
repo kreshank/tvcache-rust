@@ -124,11 +124,29 @@ struct Buffer {
 
     ~Buffer() { release(); }
 
+    size_t bytes() const { return capacity * sizeof(T); }
+
+    size_t required_capacity(size_t size) const {
+        if (size <= capacity) return capacity;
+        auto next = capacity ? capacity * 2 : 256;
+        while (next < size) next *= 2;
+        return next;
+    }
+
+    bool plan(size_t size, uint64_t budget, uint64_t& live, uint64_t& peak) const {
+        if (size <= capacity) return true;
+        uint64_t replacement = required_capacity(size) * sizeof(T);
+        // Growth allocates the replacement before freeing the old buffer.
+        if (replacement > budget - live) return false;
+        if (live + replacement > peak) peak = live + replacement;
+        live += replacement - bytes();
+        return true;
+    }
+
     cudaError_t reserve(size_t size, size_t keep = 0) {
         if (size <= capacity) return cudaSuccess;
         Buffer replacement;
-        replacement.capacity = capacity ? capacity * 2 : 256;
-        while (replacement.capacity < size) replacement.capacity *= 2;
+        replacement.capacity = required_capacity(size);
         if constexpr (Pinned) {
             CUDA_TRY(cudaMallocHost(&replacement.data, replacement.capacity * sizeof(T)));
         } else {
@@ -153,6 +171,8 @@ struct Replay {
     Buffer<Row, true> host_rows;
     Buffer<Update, true> host_updates;
     size_t previous_count = 0;
+    uint64_t device_budget = UINT64_MAX;
+    uint64_t device_peak = 0;
     Model model{};
     cudaStream_t stream = nullptr;
     cudaEvent_t events[4]{};
@@ -167,10 +187,14 @@ struct Replay {
 
 extern "C" int tvc_cuda_create(
     const double* weights, size_t size, const unsigned* widths,
-    const unsigned* relu, unsigned layers, void** out
+    const unsigned* relu, unsigned layers, uint64_t budget, void** out
 ) {
     std::unique_ptr<Replay> replay(new (std::nothrow) Replay);
     if (!replay) return cudaErrorMemoryAllocation;
+    replay->device_budget = budget;
+    uint64_t live = 0;
+    if (!replay->weights.plan(size, budget, live, replay->device_peak)
+        || !replay->result.plan(1, budget, live, replay->device_peak)) return -1;
     CUDA_TRY(cudaStreamCreateWithFlags(&replay->stream, cudaStreamNonBlocking));
     for (auto& event : replay->events) CUDA_TRY(cudaEventCreate(&event));
     CUDA_TRY(replay->weights.reserve(size));
@@ -192,6 +216,12 @@ extern "C" int tvc_cuda_choose(
     auto& replay = *static_cast<Replay*>(context);
     auto started = Clock::now();
     unsigned blocks = (count - 1) / Threads + 1;
+    uint64_t live = replay.rows.bytes() + replay.blocks.bytes() + replay.updates.bytes()
+        + replay.weights.bytes() + replay.result.bytes();
+    auto peak = replay.device_peak;
+    if (!replay.rows.plan(count, replay.device_budget, live, peak)
+        || !replay.blocks.plan(blocks, replay.device_budget, live, peak)
+        || (resident && !replay.updates.plan(update_count, replay.device_budget, live, peak))) return -1;
     CUDA_TRY(replay.rows.reserve(count, resident ? replay.previous_count : 0));
     CUDA_TRY(replay.blocks.reserve(blocks));
 
@@ -206,6 +236,7 @@ extern "C" int tvc_cuda_choose(
         bytes = count * sizeof(Row);
         std::memcpy(replay.host_rows.data, rows, bytes);
     }
+    replay.device_peak = peak;
     timing->pack_ns = ns_since(started);
     timing->upload_bytes = bytes;
     timing->download_bytes = sizeof(*rank);
@@ -246,6 +277,10 @@ extern "C" int tvc_cuda_choose(
 
 extern "C" const char* tvc_cuda_error(int status) {
     return cudaGetErrorString(static_cast<cudaError_t>(status));
+}
+
+extern "C" uint64_t tvc_cuda_device_peak(void* context) {
+    return static_cast<Replay*>(context)->device_peak;
 }
 
 extern "C" void tvc_cuda_destroy(void* context) {

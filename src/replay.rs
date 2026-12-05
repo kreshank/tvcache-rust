@@ -95,6 +95,9 @@ pub struct ReplayProfile {
     pub metadata_wall_ns: u64,
     pub metadata_rows_refreshed: u64,
     pub gpu_fallbacks: u64,
+    pub gpu_budget_fallbacks: u64,
+    pub gpu_budget_bytes: Option<u64>,
+    pub gpu_peak_device_bytes: u64,
     pub gpu_error: Option<String>,
     pub evictions: Vec<EvictionTiming>,
 }
@@ -418,9 +421,24 @@ pub async fn replay_mlp(
     backend: ReplayBackend,
     profile: bool,
 ) -> io::Result<ReplayReport> {
+    replay_mlp_with_gpu_budget(catalog, events, capacity_mib, policy, backend, profile, None).await
+}
+
+pub async fn replay_mlp_with_gpu_budget(
+    catalog: &TraceCatalog,
+    events: &[AccessRecord],
+    capacity_mib: u32,
+    policy: mlp::MlpPolicy,
+    backend: ReplayBackend,
+    profile: bool,
+    gpu_budget_bytes: Option<u64>,
+) -> io::Result<ReplayReport> {
+    if gpu_budget_bytes.is_some() && !backend.is_gpu() {
+        return Err(invalid("a GPU budget requires a GPU replay backend"));
+    }
     let started = Instant::now();
     let compact = (backend != ReplayBackend::CpuReference)
-        .then(|| CompactCandidates::new(catalog, policy.model().clone(), backend))
+        .then(|| CompactCandidates::new(catalog, policy.model().clone(), backend, gpu_budget_bytes))
         .transpose()?;
     replay_impl(
         catalog, events, capacity_mib, Some(Box::new(policy)), None, backend,
@@ -484,6 +502,9 @@ async fn replay_impl(
             metadata_wall_ns: 0,
             metadata_rows_refreshed: 0,
             gpu_fallbacks: 0,
+            gpu_budget_fallbacks: 0,
+            gpu_budget_bytes: None,
+            gpu_peak_device_bytes: 0,
             gpu_error: None,
             evictions: Vec::new(),
         }),
@@ -785,6 +806,9 @@ async fn replay_impl(
     report.replay_wall_ns = started.elapsed().as_nanos() as u64;
     if let (Some(profile), Some(rows)) = (&mut report.profile, compact) {
         profile.gpu_error = rows.gpu_error;
+        profile.gpu_budget_fallbacks = rows.gpu_budget_fallbacks;
+        profile.gpu_budget_bytes = rows.gpu_budget_bytes;
+        profile.gpu_peak_device_bytes = rows.gpu_peak_device_bytes;
     }
     report.final_bytes = used;
     report.hit_rate = if report.requests == 0 {

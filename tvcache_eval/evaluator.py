@@ -58,6 +58,13 @@ class Context:
     memory_bytes: int
     external_bytes: int
     cost_estimates: object
+    total_cache_budget_bytes: int | None = None
+
+    def fits(self, memory_bytes, external_bytes):
+        return (memory_bytes <= self.memory_budget_bytes
+                and (self.external_budget_bytes is None or external_bytes <= self.external_budget_bytes)
+                and (self.total_cache_budget_bytes is None
+                     or memory_bytes + external_bytes <= self.total_cache_budget_bytes))
 
 
 def entry_sizes(node, store_snapshot):
@@ -131,7 +138,8 @@ class Totals:
 
 
 def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=None,
-             external_budget_bytes=None, decision_sink=None, event_sink=None, cache_enabled=None):
+             external_budget_bytes=None, total_cache_budget_bytes=None,
+             decision_sink=None, event_sink=None, cache_enabled=None):
     """Run a policy OR validate one decision per access from another simulator.
 
     Sinks are optional callables receiving JSON-compatible dictionaries. A policy
@@ -140,6 +148,8 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
     number(memory_budget_bytes, "memory_budget_bytes", integer=True)
     if external_budget_bytes is not None:
         number(external_budget_bytes, "external_budget_bytes", integer=True)
+    if total_cache_budget_bytes is not None:
+        number(total_cache_budget_bytes, "total_cache_budget_bytes", integer=True)
     if (policy is None) == (decisions is None):
         raise EvaluationError("provide exactly one of policy or decisions")
     if cache_enabled is None:
@@ -148,7 +158,7 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
         raise EvaluationError("cache_enabled must be boolean")
     costs = costs or CostModel()
     entries, live_depths = {}, {}
-    memory = external = peak_memory = peak_external = 0
+    memory = external = peak_memory = peak_external = peak_combined = 0
     memory_byte_ms = external_byte_ms = 0.0
     total, groups = Totals(), {name: defaultdict(Totals) for name in ("tool", "task_id", "phase")}
     rollout_times, rollout_baselines = defaultdict(float), defaultdict(float)
@@ -169,7 +179,8 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
         estimate = estimated[node_id]
         if policy is not None:
             context = Context(resident_view, memory_budget_bytes,
-                              external_budget_bytes, memory, external, MappingProxyType(estimate))
+                              external_budget_bytes, memory, external, MappingProxyType(estimate),
+                              total_cache_budget_bytes)
             # The same estimates must drive cost-aware choices and accounting.
             policy_node = {**node, "runtime_ms": estimate["runtime_ms"],
                            "tool_cost_usd": estimate["tool_cost_usd"]}
@@ -213,6 +224,8 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
             invalid(f"memory budget exceeded: {resulting_memory} > {memory_budget_bytes}")
         if external_budget_bytes is not None and resulting_external > external_budget_bytes:
             invalid("external snapshot budget exceeded")
+        if total_cache_budget_bytes is not None and resulting_memory + resulting_external > total_cache_budget_bytes:
+            invalid("combined result and snapshot cache budget exceeded")
 
         # State reconstruction uses the pre-decision cache. Victims are removed
         # after serving the request, before the new entry is allocated.
@@ -276,6 +289,7 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
             entries[node_id] = Entry(node_id, new_memory, new_external, decision.store_snapshot, index, 1)
         memory, external = resulting_memory, resulting_external
         peak_memory, peak_external = max(peak_memory, memory), max(peak_external, external)
+        peak_combined = max(peak_combined, memory + external)
         row["memory_bytes_after"], row["external_bytes_after"] = memory, external
         total.add(row)
         for field, by_value in groups.items():
@@ -297,6 +311,7 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
     metrics.update({
         "peak_memory_bytes": peak_memory, "final_memory_bytes": memory,
         "peak_external_snapshot_bytes": peak_external, "final_external_snapshot_bytes": external,
+        "peak_combined_cache_bytes": peak_combined,
         "peak_memory_utilization": ratio(peak_memory, memory_budget_bytes),
         "average_memory_utilization": ratio(metrics["average_memory_bytes"] or 0, memory_budget_bytes),
         "trace_duration_ms": duration, "memory_byte_ms": memory_byte_ms,
@@ -319,6 +334,7 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
         "format": "tvcache-evaluation-v1", "workload": trace.name,
         "policy": getattr(policy, "name", "decision-log"),
         "memory_budget_bytes": memory_budget_bytes, "external_budget_bytes": external_budget_bytes,
+        "total_cache_budget_bytes": total_cache_budget_bytes,
         "cache_enabled": cache_enabled,
         "cost_model": costs.as_dict(), "trace_validation": trace.validation,
         "validation": {"valid": True, "decisions_checked": len(trace.events), "starts_empty": True},

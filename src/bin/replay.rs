@@ -13,10 +13,10 @@ use tvcache::{
         synthetic::*,
         CachePolicy,
     },
-    replay::{replay, replay_mlp, replay_observed, ReplayBackend, ReplayReport},
+    replay::{replay, replay_mlp_with_gpu_budget, replay_observed, ReplayBackend, ReplayReport},
 };
 
-const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY_MIB [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--backend=cpu-reference|cpu-compact|gpu-upload|gpu-resident] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
+const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY_MIB [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--backend=cpu-reference|cpu-compact|gpu-upload|gpu-resident] [--gpu-budget-bytes=N] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dump_affected = false;
     let mut backend = "cpu-reference".to_owned();
     let mut profile = false;
+    let mut gpu_budget = None;
     let mut limit_events: Option<usize> = None;
     let mut args = Vec::new();
     for arg in std::env::args().skip(1) {
@@ -40,6 +41,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dump_seed = n.parse()?;
         } else if let Some(value) = arg.strip_prefix("--backend=") {
             backend = value.to_owned();
+        } else if let Some(value) = arg.strip_prefix("--gpu-budget-bytes=") {
+            gpu_budget = Some(value.parse()?);
         } else if let Some(value) = arg.strip_prefix("--limit-events=") {
             limit_events = Some(value.parse()?);
         } else if arg == "--profile" {
@@ -73,6 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if (profile || backend != ReplayBackend::CpuReference) && (mode != "mlp" || dump_path.is_some()) {
         return Err("--backend and --profile require MLP replay without candidate dumps".into());
+    }
+    if gpu_budget.is_some() && !matches!(backend, ReplayBackend::GpuUpload | ReplayBackend::GpuResident) {
+        return Err("--gpu-budget-bytes requires a GPU replay backend".into());
     }
     let dir = PathBuf::from(&args[0]);
     let capacity: u32 = args[2].parse()?;
@@ -143,7 +149,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if mode == "mlp" {
         let mlp = MlpPolicy::from_json(BufReader::new(File::open(&args[3])?))?;
-        reports.push(replay_mlp(&catalog, &events, capacity, mlp, backend, profile).await?);
+        reports.push(replay_mlp_with_gpu_budget(&catalog, &events, capacity, mlp, backend,
+                                                profile, gpu_budget).await?);
     }
     write_decisions(decisions_dir.as_deref(), &reports)?;
     serde_json::to_writer_pretty(io::stdout().lock(), &reports)?;

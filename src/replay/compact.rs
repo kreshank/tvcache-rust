@@ -40,10 +40,14 @@ pub(super) struct CompactCandidates {
     #[cfg(feature = "cuda-replay")]
     updates: Vec<Update>,
     pub gpu_error: Option<String>,
+    pub gpu_budget_bytes: Option<u64>,
+    pub gpu_budget_fallbacks: u64,
+    pub gpu_peak_device_bytes: u64,
 }
 
 impl CompactCandidates {
-    pub fn new(catalog: &TraceCatalog, model: MlpModel, backend: ReplayBackend) -> io::Result<Self> {
+    pub fn new(catalog: &TraceCatalog, model: MlpModel, backend: ReplayBackend,
+               gpu_budget_bytes: Option<u64>) -> io::Result<Self> {
         if model.features != FeatureSet::Basic
             || model.output != Output::Score
             || model.protect_incoming
@@ -56,7 +60,9 @@ impl CompactCandidates {
             return Err(invalid("build replay with --features cuda-replay to select a GPU backend"));
         }
         #[cfg(feature = "cuda-replay")]
-        let gpu = backend.is_gpu().then(|| Gpu::new(&model)).transpose()?;
+        let gpu = if backend.is_gpu() { Gpu::new(&model, gpu_budget_bytes)? } else { None };
+        #[cfg(feature = "cuda-replay")]
+        let gpu_peak_device_bytes = gpu.as_ref().map_or(0, Gpu::peak_device_bytes);
         let ids = catalog.sorted_ids();
         let ranks = ids.iter().enumerate().map(|(i, id)| (id.clone(), i as u64)).collect();
         Ok(Self {
@@ -64,10 +70,16 @@ impl CompactCandidates {
             #[cfg(feature = "cuda-replay")]
             gpu,
             #[cfg(feature = "cuda-replay")]
-            dirty: (backend == ReplayBackend::GpuResident).then(BTreeSet::new),
+            dirty: (backend == ReplayBackend::GpuResident && gpu_peak_device_bytes != 0).then(BTreeSet::new),
             #[cfg(feature = "cuda-replay")]
             updates: Vec::new(),
             gpu_error: None,
+            gpu_budget_bytes,
+            gpu_budget_fallbacks: 0,
+            #[cfg(feature = "cuda-replay")]
+            gpu_peak_device_bytes,
+            #[cfg(not(feature = "cuda-replay"))]
+            gpu_peak_device_bytes: 0,
         })
     }
 
@@ -129,23 +141,32 @@ impl CompactCandidates {
     pub fn choose(&mut self, event: u64) -> Option<(&EntryId, Option<GpuTiming>)> {
         #[cfg(feature = "cuda-replay")]
         if let Some(gpu) = &mut self.gpu {
-            let updates = self.dirty.as_mut().map(|dirty| {
+            let updates = self.dirty.as_ref().map(|dirty| {
                 self.updates.clear();
                 self.updates.extend(dirty.iter().filter_map(|&slot| {
                     self.rows.get(slot).map(|&row| Update { slot: slot as u64, row })
                 }));
-                dirty.clear();
                 self.updates.as_slice()
             });
-            match gpu.choose(&self.rows, updates, event) {
-                Ok((rank, timing)) if self.slots.contains_key(&rank) => {
+            let selected = gpu.choose(&self.rows, updates, event);
+            self.gpu_peak_device_bytes = self.gpu_peak_device_bytes.max(gpu.peak_device_bytes());
+            match selected {
+                Ok(Some((rank, timing))) if self.slots.contains_key(&rank) => {
+                    if let Some(dirty) = &mut self.dirty {
+                        dirty.clear();
+                    }
                     return Some((&self.ids[rank as usize], Some(timing)));
                 }
-                Ok(_) => self.gpu_error = Some("CUDA selected a nonresident rank".into()),
+                Ok(None) => self.gpu_budget_fallbacks += 1,
+                Ok(Some(_)) => self.gpu_error = Some("CUDA selected a nonresident rank".into()),
                 Err(error) => self.gpu_error = Some(error.to_string()),
             }
-            self.gpu = None;
-            self.dirty = None;
+            if self.gpu_error.is_some() {
+                self.gpu = None;
+                self.dirty = None;
+            }
+        } else if self.gpu_budget_bytes.is_some() && self.gpu_error.is_none() {
+            self.gpu_budget_fallbacks += 1;
         }
         self.rows.iter()
             .map(|row| (row.score(&self.model, event), row.rank))

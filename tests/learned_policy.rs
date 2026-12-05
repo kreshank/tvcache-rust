@@ -199,3 +199,28 @@ async fn compact_replay_matches_reference_with_subtrees_and_equal_scores() {
         assert!(profile.evictions.iter().all(|e| e.total_ns >= e.selection_ns));
     }
 }
+
+#[cfg(feature = "cuda-replay")]
+#[tokio::test]
+async fn zero_device_budget_uses_compact_cpu_without_allocating_device_buffers() {
+    use tvcache::replay::replay_mlp_with_gpu_budget;
+
+    let (catalog, events) = trace("balanced");
+    let policy = || MlpPolicy::new(linear_as_mlp(&weights())).unwrap();
+    let compact = replay_mlp(&catalog, &events, 1, policy(), ReplayBackend::CpuCompact, true)
+        .await
+        .unwrap();
+    let capped = replay_mlp_with_gpu_budget(
+        &catalog, &events, 1, policy(), ReplayBackend::GpuResident, true, Some(0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(compact.decisions, capped.decisions);
+    let profile = capped.profile.unwrap();
+    assert!(!profile.evictions.is_empty());
+    assert_eq!(profile.gpu_budget_bytes, Some(0));
+    assert_eq!(profile.gpu_peak_device_bytes, 0);
+    assert_eq!(profile.gpu_budget_fallbacks, profile.evictions.len() as u64);
+    assert_eq!(profile.gpu_fallbacks, profile.gpu_budget_fallbacks);
+    assert!(profile.gpu_error.is_none());
+}

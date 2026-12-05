@@ -48,7 +48,8 @@ def write_reports(directory, reports, *, snapshots=None):
     dump_json(directory / "results.json", reports)
     rows = [{"workload": r["workload"], "policy": r["policy"],
              "memory_budget_bytes": r["memory_budget_bytes"],
-             "external_budget_bytes": r["external_budget_bytes"], **r["metrics"]} for r in reports]
+             "external_budget_bytes": r["external_budget_bytes"],
+             "total_cache_budget_bytes": r["total_cache_budget_bytes"], **r["metrics"]} for r in reports]
     if snapshots is not None:
         for row in rows:
             row.update(engine="python-reference", snapshots=snapshots,
@@ -93,6 +94,8 @@ def parser():
         command.add_argument("--cost-model", type=Path)
         command.add_argument("--external-budget-mib", type=bytes_from_mib, default=None,
                              help="optional separate cap on external snapshot storage")
+        command.add_argument("--total-cache-budget-mib", type=bytes_from_mib,
+                             help="optional shared cap on resident and external cache bytes")
         command.add_argument("--output", type=Path, default=Path("results/evaluation"))
     return result
 
@@ -146,6 +149,7 @@ def main(argv=None):
                 sink = jsonl_sink(stack, args.output / "scored.events.jsonl") if args.write_events else None
                 reports.append(evaluate(trace, memory_budget_bytes=args.budget_mib,
                                         external_budget_bytes=args.external_budget_mib,
+                                        total_cache_budget_bytes=args.total_cache_budget_mib,
                                         decisions=read_jsonl(args.decisions), costs=costs, event_sink=sink,
                                         cache_enabled=not args.no_cache))
         else:
@@ -159,6 +163,7 @@ def main(argv=None):
                             events = jsonl_sink(stack, args.output / f"{stem}.events.jsonl") if args.write_events else None
                             reports.append(evaluate(trace, memory_budget_bytes=budget,
                                                     external_budget_bytes=args.external_budget_mib,
+                                                    total_cache_budget_bytes=args.total_cache_budget_mib,
                                                     policy=ReferencePolicy(name, snapshots=not args.no_snapshots),
                                                     costs=costs, decision_sink=decisions, event_sink=events))
                 del trace

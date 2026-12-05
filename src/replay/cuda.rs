@@ -19,6 +19,7 @@ unsafe extern "C" {
         widths: *const u32,
         relu: *const u32,
         layers: u32,
+        budget: u64,
         output: *mut *mut c_void,
     ) -> i32;
     fn tvc_cuda_choose(
@@ -33,6 +34,7 @@ unsafe extern "C" {
         timing: *mut GpuTiming,
     ) -> i32;
     fn tvc_cuda_error(status: i32) -> *const c_char;
+    fn tvc_cuda_device_peak(context: *mut c_void) -> u64;
     fn tvc_cuda_destroy(context: *mut c_void);
 }
 
@@ -49,7 +51,7 @@ fn check(status: i32) -> io::Result<()> {
 }
 
 impl Gpu {
-    pub fn new(model: &MlpModel) -> io::Result<Self> {
+    pub fn new(model: &MlpModel, budget: Option<u64>) -> io::Result<Option<Self>> {
         if model.layers.len() > 8
             || model.layers.iter().any(|layer| {
                 layer.weight.len() > 64 || layer.activation == Activation::Tanh
@@ -72,16 +74,21 @@ impl Gpu {
         }
         let mut context = ptr::null_mut();
         // The CUDA wrapper consumes the host buffers before returning.
-        check(unsafe {
+        let status = unsafe {
             tvc_cuda_create(parameters.as_ptr(), parameters.len(), widths.as_ptr(),
-                            relu.as_ptr(), widths.len() as u32, &mut context)
-        })?;
-        NonNull::new(context).map(Self).ok_or_else(|| io::Error::other("CUDA context was null"))
+                            relu.as_ptr(), widths.len() as u32, budget.unwrap_or(u64::MAX), &mut context)
+        };
+        if status == -1 {
+            return Ok(None);
+        }
+        check(status)?;
+        NonNull::new(context).map(|ptr| Some(Self(ptr)))
+            .ok_or_else(|| io::Error::other("CUDA context was null"))
     }
 
     pub fn choose(
         &mut self, rows: &[CandidateRow], updates: Option<&[Update]>, event: u64,
-    ) -> io::Result<(u64, GpuTiming)> {
+    ) -> io::Result<Option<(u64, GpuTiming)>> {
         let count = u32::try_from(rows.len()).map_err(io::Error::other)?;
         if count == 0 {
             return Err(io::Error::other("CUDA replay received no candidates"));
@@ -90,11 +97,19 @@ impl Gpu {
         let mut rank = 0;
         let deltas = updates.unwrap_or_default();
         // Copies, kernels, and the result transfer complete before the call returns.
-        check(unsafe {
+        let status = unsafe {
             tvc_cuda_choose(self.0.as_ptr(), rows.as_ptr(), count, deltas.as_ptr(),
                            deltas.len() as u32, updates.is_some(), event, &mut rank, &mut timing)
-        })?;
-        Ok((rank, timing))
+        };
+        if status == -1 {
+            return Ok(None);
+        }
+        check(status)?;
+        Ok(Some((rank, timing)))
+    }
+
+    pub fn peak_device_bytes(&self) -> u64 {
+        unsafe { tvc_cuda_device_peak(self.0.as_ptr()) }
     }
 }
 

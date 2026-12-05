@@ -33,17 +33,14 @@ class ReferencePolicy:
         store_snapshot = self.snapshots and node["snapshot_candidate"] is not None
         size, external_size = entry_sizes(node, store_snapshot)
         # Decline an oversized snapshot, then still consider caching its value.
-        if (context.external_budget_bytes is not None and external_size > context.external_budget_bytes
-                or size > context.memory_budget_bytes):
+        if not context.fits(size, external_size):
             store_snapshot = False
             size, external_size = entry_sizes(node, False)
-        if size > context.memory_budget_bytes:
+        if not context.fits(size, external_size):
             return miss
         memory, external = context.memory_bytes, context.external_bytes
         victims = []
-        while (memory + size > context.memory_budget_bytes
-               or context.external_budget_bytes is not None
-               and external + external_size > context.external_budget_bytes):
+        while not context.fits(memory + size, external + external_size):
             _, last_access, victim = heappop(self.eviction_order)
             entry = context.entries.get(victim)
             # An access or an earlier eviction can leave a stale priority in the heap.
