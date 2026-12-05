@@ -10,7 +10,7 @@ from pathlib import Path
 from .costs import CostModel
 from .evaluator import EvaluationError, evaluate
 from .policies import ReferencePolicy
-from .trace import TraceError, load_trace, read_jsonl
+from .trace import TraceError, load_trace, read_jsonl, read_manifest, trace_name
 
 
 def dump_json(path, value):
@@ -43,12 +43,16 @@ def protect_inputs(inputs, outputs):
             raise EvaluationError(f"output would overwrite an input: {output}")
 
 
-def write_reports(directory, reports):
+def write_reports(directory, reports, *, snapshots=None):
     directory = Path(directory)
     dump_json(directory / "results.json", reports)
     rows = [{"workload": r["workload"], "policy": r["policy"],
              "memory_budget_bytes": r["memory_budget_bytes"],
              "external_budget_bytes": r["external_budget_bytes"], **r["metrics"]} for r in reports]
+    if snapshots is not None:
+        for row in rows:
+            row.update(engine="python-reference", snapshots=snapshots,
+                       budget_mib=row["memory_budget_bytes"] / 1024**2)
     if rows:
         columns = sorted(set().union(*(r.keys() for r in rows)))
         with (directory / "summary.csv").open("w", newline="") as stream:
@@ -100,7 +104,11 @@ def main(argv=None):
             if args.output:
                 protect_inputs([p / name for p in args.traces for name in (
                     "nodes.jsonl", "events.jsonl", "summary.json", "manifest.json")], [args.output])
-            results = [{"workload": path.name, **load_trace(path).validation} for path in args.traces]
+            results = []
+            for path in args.traces:
+                trace = load_trace(path)
+                results.append({"workload": trace.name, **trace.validation})
+                del trace
             if args.output:
                 dump_json(args.output, results)
             print(json.dumps(results, indent=2, allow_nan=False))
@@ -117,10 +125,15 @@ def main(argv=None):
         if args.command == "score" and args.write_events:
             outputs.append(args.output / "scored.events.jsonl")
         elif args.command == "run":
-            for path in paths:
+            names = [trace_name(path.resolve(), read_manifest(path)) for path in paths]
+            if len(set(names)) != len(names):
+                raise EvaluationError("duplicate workload names would overwrite reports")
+            if len(set(args.policies)) != len(args.policies) or len(set(args.budgets_mib)) != len(args.budgets_mib):
+                raise EvaluationError("duplicate policies or budgets would overwrite reports")
+            for workload in names:
                 for name in args.policies:
                     for budget in args.budgets_mib:
-                        stem = f"{path.name}.{name}.{budget}bytes"
+                        stem = f"{workload}.{name}.{budget}bytes"
                         if args.write_decisions:
                             outputs.append(args.output / f"{stem}.decisions.jsonl")
                         if args.write_events:
@@ -137,7 +150,7 @@ def main(argv=None):
                                         cache_enabled=not args.no_cache))
         else:
             for path in args.traces:
-                trace = load_trace(path)
+                trace = load_trace(path.resolve())
                 for name in args.policies:
                     for budget in args.budgets_mib:
                         stem = f"{trace.name}.{name}.{budget}bytes"
@@ -148,7 +161,8 @@ def main(argv=None):
                                                     external_budget_bytes=args.external_budget_mib,
                                                     policy=ReferencePolicy(name, snapshots=not args.no_snapshots),
                                                     costs=costs, decision_sink=decisions, event_sink=events))
-        write_reports(args.output, reports)
+                del trace
+        write_reports(args.output, reports, snapshots=not args.no_snapshots if args.command == "run" else None)
         return 0
     except (TraceError, EvaluationError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

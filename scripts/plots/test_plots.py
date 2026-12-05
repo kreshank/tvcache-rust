@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 from common import (ORIGINAL, Run, num, read_csv, select_budget, eviction_cells,
                     capacity_axis, zero_capacity_control, aggregate_seeds, seed_errors,
                     LEARNED_POLICIES, color, line_style)
+from plots_epochs import render as render_epochs
 from plots_seed_summary import render as render_seed_summary
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -108,6 +109,26 @@ class PlotTests(unittest.TestCase):
         write_rows(source, rows[:-1])
         with self.assertRaisesRegex(ValueError, "same completed seeds"):
             render_seed_summary(self.args(source))
+
+    def test_rollout_epoch_plot_uses_selected_capacity_and_engine(self):
+        source = self.root / "rollouts"
+        rows = fixture(source, ("skysql_temp1", "terminalbench_easy_temp1"))
+        rows += [{**row, "budget_mib": 4} for row in rows]
+        write_rows(source, rows)
+        with (source / "epochs.csv").open("w", newline="") as stream:
+            epochs = [{**row, "epoch": epoch, "carried_hit_rate": .5, "reset_hit_rate": .2}
+                      for row in rows for epoch in (0, 1)]
+            writer = csv.DictWriter(stream, fieldnames=list(epochs[0]))
+            writer.writeheader()
+            writer.writerows(epochs)
+        args = self.args(source)
+        args.budget_position = "largest"
+        args.policies = ["linear"]
+        [figure] = render_epochs(args)
+        plotted = read_csv(figure.with_suffix(".csv"), ["epoch", "carried_hit_rate", "reset_hit_rate"])
+        self.assertEqual(len(plotted), 4)
+        self.assertEqual({(row["policy"], row["budget_mib"]) for row in plotted}, {("linear", "4")})
+        self.assertEqual({row["workload"] for row in plotted}, {"skysql_temp1", "terminalbench_easy_temp1"})
 
     def test_capacity_axis_spaces_doublings_equally_and_keeps_zero_off_axis(self):
         fig, ax = plt.subplots()

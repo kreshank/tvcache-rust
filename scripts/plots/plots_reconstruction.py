@@ -1,6 +1,6 @@
 """Show modeled net savings at a selected capacity, averaged across seeds."""
 from common import (Run, color, label, main, num, ordered, percentage, select_budget,
-                    aggregate_seeds, seed_errors, SEED_CAPTION)
+                    aggregate_seeds, seed_errors, seed_caption, workload_label)
 
 
 def render(args):
@@ -28,14 +28,14 @@ def render(args):
                    error_kw={"elinewidth": 1})
         ax.set_xticks(range(len(rows)), [label(r["policy"]) for r in rows],
                       rotation=65 if len(rows)>8 else 25, ha="right", fontsize=8 if len(rows)>8 else 10)
-        ax.set_title(f"{workload.replace('_', ' ')} · {num(rows[0], 'budget_mib'):g} MiB")
+        ax.set_title(f"{workload_label(workload)} · {num(rows[0], 'budget_mib'):g} MiB")
         ax.set_ylabel("Fraction of uncached\ntool time saved")
         ax.axhline(0, lw=.8, color="#888888")
         percentage(ax)
     return [run.save(fig, "reconstruction/net_savings", exported,
-        SEED_CAPTION + "\n" +
-        "Bars = modeled net savings after reconstruction and modeled overheads; one error bar per policy.\n"
-        f"Each workload uses its {args.budget_position} nonzero tested capacity; synthetic costs, not training wall-clock savings.",
+        seed_caption(exported) +
+        "Bars show modeled net savings after reconstruction and cache overheads.\n"
+        f"Each workload uses its {args.budget_position} nonzero tested capacity; savings are summed over tool accesses.",
         bottom=.30 if len(ordered(exported))>8 else .23,
         hspace=.85 if len(ordered(exported))>8 else .45)]
 

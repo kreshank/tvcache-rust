@@ -7,7 +7,7 @@ with an empty cache each time: **216 policy runs**.
 
 ```sh
 cargo build --release --bin replay
-python3 scripts/replay_large_traces.py \
+python3 archive/synthetic/replay_large_traces.py \
   --output results/large-replay-v2-2026-11-08 --workers 9
 ```
 

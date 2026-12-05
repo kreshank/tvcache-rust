@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Run every implemented replay policy and independently score its decisions.
 
-Run from any directory after `cargo build --release --bins`. Outputs are kept
-separate from the historical results. Real TCG traces are not included.
+Run from any directory after `cargo build --release --bin replay`. By default,
+replay the SkyRL-SQL and Terminal-Bench captures under ../tvcache-rollouts.
 """
 import argparse
+from collections import Counter, defaultdict
 import csv
 import json
 import math
@@ -14,16 +15,50 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from tvcache_eval.__main__ import bytes_from_mib
 from tvcache_eval.evaluator import evaluate
 from tvcache_eval.policies import ReferencePolicy
-from tvcache_eval.trace import load_trace, read_jsonl
+from tvcache_eval.trace import TraceError, load_trace, read_jsonl, read_manifest, trace_name
 
-SWEEP = {
-    "balanced": [0, 1, 3, 5, 8, 10],
-    "expensive_reuse": [0, 1, 2, 4, 6, 7],
-    "popularity_shift": [0, 1, 3, 5, 8, 10],
-    "memory_pressure": [0, 133, 331, 661, 991, 1321],
-}
+MIB = 1024**2
+
+DATASETS = ("skysql_temp1", "terminalbench_easy_temp1", "terminalbench_medium_temp1")
+
+
+def default_budgets(catalog_bytes):
+    # Span pressure and full retention using logical entry bytes, not JSONL size.
+    return sorted({0, *(max(1, math.ceil(catalog_bytes / (MIB * divisor)))
+                        for divisor in (32, 8, 4, 2, 1))})
+
+
+def epoch_reference(trace):
+    """Exact-history reuse with an unlimited cache, carried or reset each epoch."""
+    seen_by_phase = defaultdict(set)
+    carried_hits = Counter()
+    requests = Counter()
+    for event in trace.events:
+        phase = event["phase"]
+        node_id = event["node_id"]
+        requests[phase] += 1
+        carried_hits[phase] += event["event_index"] != trace.nodes[node_id]["first_seen_event"]
+        seen_by_phase[phase].add(node_id)
+    return {str(phase): {"carried_hit_rate": carried_hits[phase] / count,
+                         "reset_hit_rate": 1 - len(seen_by_phase[phase]) / count}
+            for phase, count in requests.items()}
+
+
+def write_csv(path, rows):
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=sorted(set().union(*(r.keys() for r in rows))))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def add_result(rows, epochs, scored, cell, reference, **native_metrics):
+    rows.append({**cell, **native_metrics, **scored["metrics"]})
+    epochs.extend({**cell, "epoch": int(phase), "requests": metrics["requests"],
+                   "hits": metrics["hits"], "hit_rate": metrics["hit_rate"], **reference[phase]}
+                  for phase, metrics in scored["by_phase"].items() if phase in reference)
 
 
 def dump(path, value):
@@ -53,8 +88,13 @@ def check_rust_bytes(trace, decisions, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "results/compatibility-2026-11-07")
-    parser.add_argument("--datasets", nargs="+", choices=list(SWEEP), default=list(SWEEP))
+    parser.add_argument("--output", type=Path, default=ROOT / "results/rollout-replay")
+    parser.add_argument("--rollouts-root", type=Path, default=ROOT.parent / "tvcache-rollouts")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--datasets", nargs="+", choices=DATASETS)
+    selection.add_argument("--traces", nargs="+", type=Path, help="explicit replay directories")
+    parser.add_argument("--external-budget-mib", type=bytes_from_mib,
+                        help="optional cap on external storage for snapshot-enabled references")
     parser.add_argument("--budgets-mib", nargs="+", type=int,
                         help="override each selected workload's default capacity grid (integer MiB)")
     args = parser.parse_args()
@@ -63,30 +103,46 @@ def main():
             parser.error("budgets must be nonnegative MiB integers fitting Rust's u32 capacity argument")
         if len(set(args.budgets_mib)) != len(args.budgets_mib):
             parser.error("duplicate budgets would overwrite decision logs")
-    if len(set(args.datasets)) != len(args.datasets):
-        parser.error("duplicate datasets would overwrite results")
-    sweep = {name: sorted(args.budgets_mib) if args.budgets_mib is not None else SWEEP[name]
-             for name in args.datasets}
+    paths = [path.resolve() for path in (args.traces or [
+        args.rollouts_root / name / "replay" for name in (args.datasets or DATASETS)
+    ])]
+    if len(set(paths)) != len(paths):
+        parser.error("duplicate traces would overwrite results")
     output = args.output.resolve()
+    try:
+        names = [trace_name(path, read_manifest(path)) for path in paths]
+    except TraceError as exc:
+        parser.error(str(exc))
+    if len(set(names)) != len(names):
+        parser.error("duplicate workload names would overwrite results")
+    if output in paths:
+        parser.error("choose an output directory separate from the replay inputs")
     output.mkdir(parents=True, exist_ok=True)
     (output / "completion.json").unlink(missing_ok=True)
-    rows = []
-    validation = []
+    (output / "epochs.csv").unlink(missing_ok=True)
+    rows, epochs, validation = [], [], []
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    dump(output / "run.json", {"git_revision": revision, "budgets_mib": sweep,
-         "inputs": "data/synthetic only; real TCG traces unavailable",
-         "costs": "synthetic fixture costs; default zero cache overheads; uncalibrated",
-         "external_snapshot_budget_bytes": None})
-    for dataset, budgets in sweep.items():
-        trace = load_trace(ROOT / "data/synthetic" / dataset)
+    run = {"git_revision": revision, "budgets_mib": {}, "inputs": {},
+           "costs": "trace runtimes and prices; default zero cache overheads and storage prices",
+           "external_snapshot_budget_bytes": args.external_budget_mib}
+    for path in paths:
+        trace = load_trace(path)
+        dataset = trace.name
+        budgets = sorted(args.budgets_mib) if args.budgets_mib is not None else default_budgets(
+            trace.validation["unique_cache_entry_bytes"])
+        run["budgets_mib"][dataset] = budgets
+        run["inputs"][dataset] = {"trace_directory": str(path), "manifest": trace.manifest}
+        dump(output / "run.json", run)
         validation.append({"workload": dataset, **trace.validation})
+        reference = (epoch_reference(trace) if trace.manifest.get("capture_config", {}).get("epochs")
+                     and all("phase" in event for event in trace.events) else {})
         for mib in budgets:
             run_dir = output / dataset / f"{mib}mib"
             run_dir.mkdir(parents=True, exist_ok=True)
             commands = [(["all"], run_dir / "rust"),
                         (["linear", "configs/lfu-persistent.json"], run_dir / "rust-persistent")]
             for mode, decisions_dir in commands:
-                command = [str(ROOT / "target/release/replay"), f"data/synthetic/{dataset}",
+                command = [str(ROOT / "target/release/replay"), str(path),
                            mode[0], str(mib), *mode[1:], f"--decisions={decisions_dir}"]
                 reports = json.loads(subprocess.check_output(command, cwd=ROOT, text=True))
                 dump(decisions_dir / "replay.json", reports)
@@ -94,44 +150,46 @@ def main():
                     label = "lfu-persistent" if len(mode) > 1 else report["policy"]
                     decisions = list(read_jsonl(decisions_dir / f"{report['policy']}.decisions.jsonl"))
                     check_rust_bytes(trace, decisions, report)
-                    scored = evaluate(trace, memory_budget_bytes=mib * 1024**2, decisions=decisions)
+                    scored = evaluate(trace, memory_budget_bytes=mib * MIB, decisions=decisions)
                     metrics = scored["metrics"]
                     assert metrics["hits"] == report["hits"]
                     assert math.isclose(metrics["gross_hit_time_ms"], report["gross_tool_ms_saved"], rel_tol=1e-9, abs_tol=1e-7)
                     assert math.isclose(metrics["gross_hit_cost_usd"], report["gross_tool_cost_usd_saved"], rel_tol=1e-9, abs_tol=1e-7)
                     if mib == 0:
                         assert metrics["hits"] == metrics["peak_memory_bytes"] == 0
-                    if mib * 1024**2 >= trace.validation["unique_cache_entry_bytes"]:
+                    if mib * MIB >= trace.validation["unique_cache_entry_bytes"]:
                         assert metrics["hits"] == trace.validation["repeat_accesses"]
                     dump(decisions_dir / f"{label}.scored.json", scored)
-                    rows.append({"engine": "rust", "workload": dataset, "budget_mib": mib,
-                                 "policy": label, "snapshots": False,
-                                 "rust_peak_bytes": report["peak_bytes_after_enforcement"],
-                                 "rust_final_bytes": report["final_bytes"],
-                                 "rust_policy_ns_per_request": report["policy_ns"] / report["requests"],
-                                 "rust_bypassed_missing_parent": report["bypassed_missing_parent"],
-                                 "rust_peak_bytes_before_enforcement": report["peak_bytes_before_enforcement"],
-                                 **metrics})
+                    add_result(
+                        rows, epochs, scored, {"engine": "rust", "workload": dataset, "budget_mib": mib,
+                                              "policy": label, "snapshots": False}, reference,
+                        rust_peak_bytes=report["peak_bytes_after_enforcement"],
+                        rust_final_bytes=report["final_bytes"],
+                        rust_policy_ns_per_request=report["policy_ns"] / report["requests"],
+                        rust_bypassed_missing_parent=report["bypassed_missing_parent"],
+                        rust_peak_bytes_before_enforcement=report["peak_bytes_before_enforcement"],
+                    )
             for snapshots in (False, True):
                 for name in ("none", "lru", "lfu"):
-                    scored = evaluate(trace, memory_budget_bytes=mib * 1024**2,
-                                      policy=ReferencePolicy(name, snapshots=snapshots))
+                    scored = evaluate(trace, memory_budget_bytes=mib * MIB,
+                                      policy=ReferencePolicy(name, snapshots=snapshots),
+                                      external_budget_bytes=args.external_budget_mib if snapshots else None)
                     metrics = scored["metrics"]
                     if name == "none" or mib == 0:
                         assert metrics["hits"] == metrics["peak_memory_bytes"] == 0
                     if name == "none":
                         assert metrics["net_time_saved_ms"] == metrics["net_cost_saved_usd"] == 0
-                    if name != "none" and mib * 1024**2 >= trace.validation["unique_cache_entry_bytes"]:
+                    if name != "none" and mib * MIB >= trace.validation["unique_cache_entry_bytes"]:
                         assert metrics["hits"] == trace.validation["repeat_accesses"]
                     dump(run_dir / f"python-{name}-snapshots-{snapshots}.json", scored)
-                    rows.append({"engine": "python-reference", "workload": dataset,
-                                 "budget_mib": mib, "policy": name, "snapshots": snapshots, **metrics})
+                    add_result(rows, epochs, scored, {"engine": "python-reference", "workload": dataset,
+                               "budget_mib": mib, "policy": name, "snapshots": snapshots}, reference)
             # Save after every budget so partial output remains inspectable.
-            with (output / "summary.csv").open("w", newline="") as stream:
-                writer = csv.DictWriter(stream, fieldnames=sorted(set().union(*(r.keys() for r in rows))))
-                writer.writeheader()
-                writer.writerows(rows)
+            write_csv(output / "summary.csv", rows)
+            if epochs:
+                write_csv(output / "epochs.csv", epochs)
             print(f"{dataset} {mib} MiB: Rust policies scored and reference runs passed ({len(rows)} total)", flush=True)
+        del trace
     dump(output / "validation.json", validation)
     dump(output / "completion.json", {"complete": True, "runs": len(rows),
          "rust_runs": sum(r["engine"] == "rust" for r in rows),

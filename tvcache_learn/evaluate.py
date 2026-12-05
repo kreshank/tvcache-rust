@@ -9,13 +9,12 @@ is LinearPolicy weights (linear) or a tvcache-mlp-v1 model (mlp).
 
 import argparse
 import csv
-import json
 import os
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from .common import budget_rule, ensure_replay, load_split, run_replay, score
+from .common import budget_rule, ensure_replay, load_split, run_replay, score, trace_stats, workload_name
 
 FIELDS = ["trace", "budget_mib", "policy", "hit_rate", "tool_time_saved_ms",
           "saved_fraction_of_achievable", "tool_cost_saved_usd", "gross_tool_ms_saved",
@@ -36,8 +35,8 @@ def run_one(job):
     trace, mib, (name, mode, path) = job
     report, log = run_replay(trace, mode, mib, model=path, decisions=True)
     metrics = score(trace, mib, log)
-    ceiling = json.loads((Path(trace) / "summary.json").read_text())["repeat_tool_time_ms"]
-    return {"trace": Path(trace).name, "budget_mib": mib, "policy": name,
+    ceiling = trace_stats(trace)["repeat_tool_time_ms"]
+    return {"trace": workload_name(trace), "budget_mib": mib, "policy": name,
             "hit_rate": metrics["hit_rate"], "tool_time_saved_ms": metrics["tool_time_saved_ms"],
             "saved_fraction_of_achievable": metrics["tool_time_saved_ms"] / ceiling if ceiling else None,
             "tool_cost_saved_usd": metrics["tool_cost_saved_usd"],
@@ -80,9 +79,11 @@ def main(argv=None):
         by_policy[row["policy"]].append(row)
     print(f"{'policy':<16}{'runs':>5}{'hit rate':>10}{'saved/achievable':>18}{'policy ns/req':>15}")
     for name, rs in by_policy.items():
-        mean = lambda k: sum(r[k] for r in rs) / len(rs)
-        print(f"{name:<16}{len(rs):>5}{mean('hit_rate'):>10.3f}"
-              f"{mean('saved_fraction_of_achievable'):>18.3f}{mean('policy_ns_per_request'):>15.0f}")
+        def mean(metric, digits=3):
+            values = [row[metric] for row in rs if row[metric] is not None]
+            return f"{sum(values) / len(values):.{digits}f}" if values else "n/a"
+        print(f"{name:<16}{len(rs):>5}{mean('hit_rate'):>10}"
+              f"{mean('saved_fraction_of_achievable'):>18}{mean('policy_ns_per_request', 0):>15}")
     print(f"wrote {args.out}")
 
 

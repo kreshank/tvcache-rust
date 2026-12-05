@@ -1,4 +1,4 @@
-"""Load the project's synthetic format and check graph and causal-history invariants."""
+"""Load replay traces and check graph and causal-history invariants."""
 
 import hashlib
 import json
@@ -44,6 +44,24 @@ def read_jsonl(path):
         raise TraceError(f"{path}: {exc}") from exc
 
 
+def trace_name(directory, manifest):
+    """Name a replay by its workload, including captures stored under WORKLOAD/replay."""
+    name = manifest.get("workload")
+    if name is None:
+        name = directory.parent.name if directory.name == "replay" and directory.parent.name else directory.name
+    if not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name:
+        raise TraceError(f"{directory}: invalid workload name")
+    return name
+
+
+def read_manifest(directory):
+    path = directory / "manifest.json"
+    manifest = read_json(path) if path.exists() else {}
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files_sha256", {}), dict):
+        raise TraceError("manifest and files_sha256 must be objects")
+    return manifest
+
+
 @dataclass(frozen=True)
 class Trace:
     name: str
@@ -55,12 +73,10 @@ class Trace:
 
 def load_trace(directory, *, verify_hashes=True):
     """Validate before evaluation; never silently sort or repair malformed traces."""
-    directory = Path(directory)
-    manifest_path = directory / "manifest.json"
-    manifest = read_json(manifest_path) if manifest_path.exists() else {}
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("files_sha256", {}), dict):
-        raise TraceError("manifest and files_sha256 must be objects")
+    directory = Path(directory).resolve()
+    manifest = read_manifest(directory)
     checked_hashes = []
+    # Captured rollouts also use this legacy schema identifier.
     if manifest and manifest.get("format") != "tvcache-synthetic-v1":
         raise TraceError("unsupported trace format")
     if verify_hashes:
@@ -249,5 +265,5 @@ def load_trace(directory, *, verify_hashes=True):
                     raise TraceError(f"summary phase {phase} rollout mismatch")
             if set(phase_rollouts) - observed_phases:
                 raise TraceError("summary missing observed phase")
-    return Trace(directory.name, nodes, events, manifest,
+    return Trace(trace_name(directory, manifest), nodes, events, manifest,
                  {**stats, "valid": True, "sha256_verified": sorted(checked_hashes)})

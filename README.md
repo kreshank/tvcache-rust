@@ -1,18 +1,18 @@
 # tvcache
 
-Benchmark plotting scripts live in [`scripts/plots/`](scripts/plots/README.md).
-Generate the current figures with
-`scripts/plots/.venv/bin/python scripts/plots/plots_all.py`; inputs are grouped
-by run directory and outputs go to [`results/plots/`](results/plots/README.md).
-See the plotting guide for environment setup and multi-run inputs.
+Benchmark the captured SkyRL-SQL and Terminal-Bench rollouts with Python 3.10+
+and Matplotlib, then open the [result gallery](results/plots/rollout-replay/index.html).
 
-Run the synthetic original-versus-FIFO comparison with
-`cargo run --bin replay -- data/synthetic/balanced both 1`.
-See [replay instructions and assumptions](docs/replay.md) and the
-[shared policy contract](docs/policy-contract.md).
+```sh
+cargo build --release --bin replay
+python3 scripts/benchmark_compatibility.py
+python3 scripts/plots/plots_all.py
+```
 
-The [linear TCG heuristic](docs/linear-policy.md) is available with
-`cargo run --bin replay -- data/synthetic/balanced linear 1`.
+See the [rollout replay guide](docs/real-trace-benchmark.md#evaluate-captured-rollouts)
+for trace locations and evaluation assumptions, and the [plotting guide](scripts/plots/README.md)
+for environment setup. The [synthetic tooling archive](archive/synthetic/README.md)
+preserves the generators and stress experiments.
 
 An in-memory cache server for **agentic RL rollouts**. It stores the result of
 each tool call, keyed by the sequence of state-mutating calls that produced it,

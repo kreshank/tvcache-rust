@@ -4,7 +4,7 @@ import statistics
 
 from common import (Run, color, label, legend, main, num, ordered, percentage,
                     eviction_cells, capacity_axis, zero_capacity_control,
-                    aggregate_seeds, seed_errors, SEED_CAPTION, line_style)
+                    aggregate_seeds, seed_errors, seed_caption, line_style)
 
 
 def render(args):
@@ -51,13 +51,13 @@ def render(args):
                             linestyle=line_style(policy))
             if name == "hit_rate" and workload in validation:
                 ax.axhline(validation[workload]["repeat_fraction"], ls="-", color="#777777", lw=1.4,
-                           label="Mean full-cache repeat ceiling")
+                           label="Full-cache repeat ceiling")
             if workload in validation:
                 fits_at = validation[workload]["unique_cache_entry_bytes"] / 1024**2
                 minimum = min(num(r, "budget_mib") for r in rows if num(r, "budget_mib") > 0)
                 maximum = max(num(r, "budget_mib") for r in rows)
                 if minimum <= fits_at <= maximum:
-                    ax.axvline(fits_at, ls="-", color="#777777", lw=1.2, label="Mean full catalog fits")
+                    ax.axvline(fits_at, ls="-", color="#777777", lw=1.2, label="Full catalog fits")
                 if fits_at < maximum:
                     ax.axvspan(max(fits_at, minimum), maximum, color="#64748B", alpha=.08, zorder=0)
             raw = [r for r in source if (r.get("family") or r["workload"]) == workload]
@@ -75,10 +75,10 @@ def render(args):
                 ax.axhline(0, color="#999999", lw=.7)
         legend(fig, panels[0][0])
         figures.append(run.save(fig, f"capacity/{name}", exported,
-            SEED_CAPTION + "\n" +
-            "Synthetic estimates include reconstruction; cache overheads/prices follow the input cost model.\n"
+            seed_caption(exported) +
+            "Modeled tool time includes reconstruction and uses the trace timings and configured cache overheads.\n"
             "Only tested positive capacities are shown on the base-2 log axis; zero-budget controls remain off-axis.\n"
-            "Catalog/repeat guides use seed means; the full-catalog marker appears only within the tested range.",
+            "The full-catalog marker appears within the tested range. Seeded traces use means for the guides.",
             bottom=.19))
     return figures
 

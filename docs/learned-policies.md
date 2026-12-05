@@ -11,6 +11,11 @@ Use the venv with torch and numpy (`python3.12 -m venv .venv && .venv/bin/pip in
 A split manifest lists trace directories for `train`, `val` and `test`, plus
 default `budget_fractions` of each trace's unique entry bytes. See
 `configs/learn/smoke-split.json`, which is for smoke tests only.
+For captured rollouts, point a split manifest at the
+[workload replay directories](real-trace-benchmark.md#evaluate-captured-rollouts).
+Use disjoint traces across split roles. When a capture has no `summary.json`,
+capacity fractions and the achievable savings ceiling come from its validated
+catalog and ordered accesses.
 
 ```sh
 P=.venv/bin/python

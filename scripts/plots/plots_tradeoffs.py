@@ -1,6 +1,6 @@
 """Matched comparisons against the original enforcer, averaged across seeds."""
 from common import (ORIGINAL, Run, color, label, legend, main, num, ordered, percentage,
-                    capacity_axis, zero_capacity_control, aggregate_seeds, seed_errors, SEED_CAPTION, line_style)
+                    capacity_axis, zero_capacity_control, aggregate_seeds, seed_errors, seed_caption, line_style)
 
 
 def render(args):
@@ -39,8 +39,8 @@ def render(args):
         percentage(ax)
     legend(fig, panels[0][0])
     figures.append(run.save(fig, "tradeoffs/vs_original", exported,
-        SEED_CAPTION + "\n" +
-        "Baseline ratios are paired by trace seed and capacity before averaging; positive = less modeled tool-work time.\n"
+        seed_caption(exported) +
+        "Baseline ratios are paired by trace and capacity; positive = less modeled tool-work time.\n"
         "Original is the repository enforcer; equal-score ties may vary. Base-2 log capacity; zero controls off-axis."))
     overhead = [{**r, "plotted_microseconds_per_request": num(r, "rust_policy_ns_per_request")/1000}
                 for r in source if r["policy"] != ORIGINAL and num(r, "budget_mib") > 0]
@@ -61,7 +61,7 @@ def render(args):
         ax.set_yscale("symlog", linthresh=1)
     legend(fig, panels[0][0])
     figures.append(run.save(fig, "tradeoffs/policy_overhead", overhead_rows,
-        SEED_CAPTION + "\n" +
+        seed_caption(overhead_rows) +
         "Rust callbacks only; candidate construction/engine work excluded. Original enforcer is not instrumented.\n"
         "Concurrent local runs: diagnostic timings, not isolated microbenchmarks. Base-2 log capacity."))
     return figures

@@ -51,7 +51,7 @@ class Entry:
 
 @dataclass(frozen=True)
 class Context:
-    # A policy sees only resident entries and the current access, not future nodes.
+    # Entries are a read-only view of residency for the duration of decide().
     entries: object
     memory_budget_bytes: int
     external_budget_bytes: int | None
@@ -156,6 +156,7 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
         "runtime_ms", "tool_cost_usd", "snapshot_create_ms", "snapshot_restore_ms",
         "snapshot_create_usd", "snapshot_restore_usd")}
         for node_id, node in trace.nodes.items()}
+    resident_view = MappingProxyType(entries)
     supplied = iter(decisions) if decisions is not None else None
     previous_time = trace.events[0]["time_ms"] if trace.events else 0
     # Explicit pairing catches both missing and surplus decision records.
@@ -167,7 +168,7 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
         node = trace.nodes[node_id]
         estimate = estimated[node_id]
         if policy is not None:
-            context = Context(MappingProxyType(entries.copy()), memory_budget_bytes,
+            context = Context(resident_view, memory_budget_bytes,
                               external_budget_bytes, memory, external, MappingProxyType(estimate))
             # The same estimates must drive cost-aware choices and accounting.
             policy_node = {**node, "runtime_ms": estimate["runtime_ms"],
@@ -322,7 +323,7 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
         "cost_model": costs.as_dict(), "trace_validation": trace.validation,
         "validation": {"valid": True, "decisions_checked": len(trace.events), "starts_empty": True},
         "assumptions": [
-            "Synthetic estimates unless cost_model.calibrated is true; zero overheads are placeholders.",
+            "Tool timings and prices follow the input trace and cost model. Zero cache overheads are placeholders.",
             "Sequential per-access model with live sandbox state per rollout; no concurrency or GPU makespan model.",
             "Exact task-scoped value hits are lazy; misses restore the deepest resident ancestor ahead of live state and replay the suffix.",
             "Entries bundle values and optional snapshots; eviction retains the logical prefix directory, whose memory is excluded.",

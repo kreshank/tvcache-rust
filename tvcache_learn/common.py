@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from tvcache_eval.trace import read_manifest, trace_name
+
 REPO = Path(__file__).resolve().parent.parent
 REPLAY = REPO / "target" / "release" / "replay"
 MIB = 1024 ** 2
@@ -44,8 +46,7 @@ def budget_rule(fractions=None, mib=None):
     fractions = fractions or [0.1, 0.25, 0.5]
 
     def rule(trace_dir):
-        summary = json.loads((Path(trace_dir) / "summary.json").read_text())
-        total = summary["unique_cache_entry_bytes"]
+        total = trace_stats(str(trace_dir))["unique_cache_entry_bytes"]
         return sorted({max(1, math.ceil(f * total / MIB)) for f in fractions})
     return rule
 
@@ -81,6 +82,19 @@ def run_replay(trace_dir, mode, mib, model=None, extra=(), decisions=False):
 def load_trace(trace_dir):
     from tvcache_eval.trace import load_trace as load
     return load(trace_dir)
+
+
+@functools.lru_cache(maxsize=32)
+def trace_stats(trace_dir):
+    summary = Path(trace_dir) / "summary.json"
+    if summary.is_file():
+        return json.loads(summary.read_text())
+    return load_trace(trace_dir).validation
+
+
+def workload_name(trace_dir):
+    directory = Path(trace_dir).resolve()
+    return trace_name(directory, read_manifest(directory))
 
 
 def score(trace_dir, mib, log):

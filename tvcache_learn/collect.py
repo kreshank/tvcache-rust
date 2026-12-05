@@ -15,19 +15,20 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .common import budget_rule, ensure_replay, load_split, run_replay
+from .common import budget_rule, ensure_replay, load_split, run_replay, workload_name
 from .evaluate import parse_policy
 
 
 def jobs(splits, budgets, policies, out):
-    names = Counter(d.name for dirs in splits.values() for d in dirs)
+    workloads = {trace: workload_name(trace) for dirs in splits.values() for trace in dirs}
+    names = Counter(workloads[trace] for dirs in splits.values() for trace in dirs)
     if dup := [n for n, c in names.items() if c > 1]:
-        raise ValueError(f"trace directory names must be unique across splits: {dup}")
+        raise ValueError(f"workload names must be unique across splits: {dup}")
     for split, dirs in splits.items():
         for trace in dirs:
             for mib in budgets(trace):
                 for policy in policies:
-                    yield split, trace, mib, policy, out / split / f"{trace.name}.{policy[0]}.{mib}mib.jsonl"
+                    yield split, trace, mib, policy, out / split / f"{workloads[trace]}.{policy[0]}.{mib}mib.jsonl"
 
 
 def main(argv=None):
@@ -62,7 +63,7 @@ def main(argv=None):
             f"--dump-candidates={partial}", f"--dump-per-eviction={args.per_eviction}",
             f"--dump-seed={args.seed}", *(["--dump-affected"] if args.affected else [])])
         partial.rename(path)
-        return f"{split:<5} {trace.name:<24} {name:<14} {mib:>6} MiB  hit {report['hit_rate']:.3f}  evictions {report['evicted_entries']}"
+        return f"{split:<5} {workload_name(trace):<24} {name:<14} {mib:>6} MiB  hit {report['hit_rate']:.3f}  evictions {report['evicted_entries']}"
 
     with ThreadPoolExecutor(args.workers) as pool:
         for line in pool.map(run, todo):

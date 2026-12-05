@@ -16,8 +16,9 @@ import subprocess
 import sys
 from time import perf_counter
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
 from benchmark_compatibility import check_rust_bytes
 from tvcache_eval.trace import load_trace, read_jsonl
 from tvcache_eval.evaluator import evaluate
@@ -117,7 +118,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     sources = [ROOT / p for p in ("src/replay.rs", "src/policy/history.rs", "src/policy/classic.rs", "src/policy/fifo.rs",
         "src/policy/linear.rs", "configs/lfu-persistent.json", "tvcache_eval/evaluator.py",
-        "tvcache_eval/trace.py", "tvcache_eval/costs.py", "target/release/replay", "scripts/replay_large_traces.py")]
+        "tvcache_eval/trace.py", "tvcache_eval/costs.py", "target/release/replay", "archive/synthetic/replay_large_traces.py")]
     metadata = {"budgets_mib": sorted(args.budgets_mib), "policies": POLICIES,
         "traces": items, "suite_sha256": digest(args.suite), "workers": args.workers,
         "source_sha256": {str(p.relative_to(ROOT)): digest(p) for p in sources},

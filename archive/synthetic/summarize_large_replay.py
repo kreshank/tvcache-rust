@@ -96,9 +96,9 @@ def summarize(directory):
         '- `optimization-equivalence.json`: the large balanced replay preserved all 199,507 linear-policy decisions.', '',
         '## Scope and reproduction','',
         'Result-only synthetic replay; no admitted snapshots or TTL expiry. Modeled cache overheads and storage prices are zero placeholders. The original enforcer has nondeterministic equal-score ties; its ranges include that variation as well as differences between traces. Error bars show observed seed ranges, not confidence intervals. Callback/wall timings were collected under concurrent execution and are diagnostic, not isolated CPU measurements.', '',
-        'Replay bookkeeping was optimized without changing policy scoring/admission rules. Exact decision comparisons, subtree membership/byte reference checks, all 27 Rust tests, and all 9 plotting tests passed. See [evaluation methods](../../docs/large-trace-evaluation.md).', '',
-        '```sh',f'python3 scripts/replay_large_traces.py --workers 9 --output results/{directory.name}',
-        f'python3 scripts/summarize_large_replay.py --input results/{directory.name}',
+        'Replay bookkeeping was optimized without changing policy scoring/admission rules. Exact decision comparisons, subtree membership/byte reference checks, all 27 Rust tests, and all 9 plotting tests passed. See [evaluation methods](../../archive/synthetic/large-trace-evaluation.md).', '',
+        '```sh',f'python3 archive/synthetic/replay_large_traces.py --workers 9 --output results/{directory.name}',
+        f'python3 archive/synthetic/summarize_large_replay.py --input results/{directory.name}',
         f'scripts/plots/.venv/bin/python scripts/plots/plots_all.py --input results/{directory.name} --skip capacity tradeoffs reconstruction snapshots scaling paper','```']
     (directory/'README.md').write_text('\n'.join(lines)+'\n')
     print('Overall normalized time-savings means:')

@@ -42,7 +42,7 @@ with `Box<dyn CachePolicy>`. No model runtime is required by the interface.
 On flattened traces (every node made top-level), decisions are identical to a
 single-entry reference LRU/LFU; `cargo test --test replay flat_` checks that.
 `replay::check_decisions` rebuilds residency from any run's decision log and
-checks hits, victims, and the budget; `cargo run --release --bin sweep` applies
+checks hits, victims, and the budget; `cargo run --release --example synthetic-sweep` applies
 it to every policy on every trace and budget.
 
 ## Existing server behavior

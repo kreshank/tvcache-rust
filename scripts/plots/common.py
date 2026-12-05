@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import PercentFormatter, LogLocator, FuncFormatter
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_INPUT = ROOT / "results/compatibility-2026-11-07"
+DEFAULT_INPUT = ROOT / "results/rollout-replay"
 REFERENCES = Path(__file__).parent / "references/tvcache-v1"
 ORIGINAL = "original-ttl-and-watermark"
 POLICIES = [ORIGINAL, "fifo", "linear", "lru", "lfu", "lfu-persistent", "none"]
@@ -31,7 +31,7 @@ COLORS.update({policy: plt.get_cmap("turbo")((i+.5)/len(LEARNED_POLICIES))
                for i, policy in enumerate(LEARNED_POLICIES)})
 COLORS["lin-belady"] = COLORS["linear"]
 SEED_CAPTION = ("Equal-weight means across seeds; error bars = observed min–max seed range, not confidence intervals.\n"
-                "Ratios are computed per seed before averaging; unseeded inputs have no error bars.")
+                "Ratios are computed per seed before averaging.\n")
 plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10,
     "axes.spines.top": False, "axes.spines.right": False, "axes.titleweight": "bold",
     "axes.grid": True, "grid.alpha": .18, "axes.axisbelow": True,
@@ -122,6 +122,10 @@ def aggregate_seeds(rows, fields):
     return result
 
 
+def seed_caption(rows):
+    return SEED_CAPTION if any(row.get("seed_ids") for row in rows) else ""
+
+
 def seed_errors(rows, field):
     """Asymmetric observed ranges around each mean, in Matplotlib's yerr format."""
     if all(num(r, "seeds") <= 1 for r in rows):
@@ -148,6 +152,14 @@ def eviction_cells(rows):
 
 def label(policy):
     return LABELS.get(policy, policy)
+
+
+def workload_label(workload):
+    return {
+        "skysql_temp1": "SkyRL-SQL",
+        "terminalbench_easy_temp1": "Terminal-Bench Easy",
+        "terminalbench_medium_temp1": "Terminal-Bench Medium",
+    }.get(workload, workload.replace("_", " "))
 
 
 def color(policy):
@@ -208,15 +220,21 @@ class Run:
         for ax in axes.flat[len(workloads):]:
             ax.set_visible(False)
         for ax, name in zip(axes.flat, workloads):
-            ax.set_title(name.replace("_", " "))
+            ax.set_title(workload_label(name))
         return fig, list(zip(axes.flat, workloads))
 
     def save(self, fig, stem, rows, caption, *, bottom=.14, top=.84, wspace=.27, hspace=.45):
         path = self.output / stem
         path.parent.mkdir(parents=True, exist_ok=True)
-        fig.text(.02, .016, caption, fontsize=8, color="#4B5563", va="bottom")
-        if any(len(item.get_texts()) > 12 for item in fig.legends):
-            top = min(top, .76)
+        caption_text = fig.text(.02, .016, caption, fontsize=8, color="#4B5563", va="bottom")
+        renderer = fig.canvas.get_renderer()
+        to_figure = fig.transFigure.inverted()
+        caption_top = caption_text.get_window_extent(renderer).transformed(to_figure).y1
+        # Leave room for tick labels and axis titles above the caption.
+        bottom = max(bottom, caption_top + .46 / fig.get_figheight())
+        for item in fig.legends:
+            legend_bottom = item.get_window_extent(renderer).transformed(to_figure).y0
+            top = min(top, legend_bottom - .27 / fig.get_figheight())
         fig.subplots_adjust(top=top, bottom=bottom, left=.09, right=.97, hspace=hspace, wspace=wspace)
         for extension in ("png", "pdf"):
             fig.savefig(path.with_suffix("." + extension), dpi=180, bbox_inches="tight")
@@ -225,7 +243,7 @@ class Run:
             writer = csv.DictWriter(stream, fieldnames=sorted(set().union(*(r.keys() for r in rows))))
             writer.writeheader()
             writer.writerows(rows)
-        sources = [self.source / n for n in ("summary.csv", "validation.json", "run.json", "load-summary.csv")]
+        sources = [self.source / n for n in ("summary.csv", "validation.json", "run.json", "load-summary.csv", "epochs.csv")]
         sources += sorted(REFERENCES.glob("*.csv")) if stem.startswith("paper/") else []
         provenance = {"caption": caption, "input_directory": str(self.source), "mode": self.mode,
                       "budget_position": self.budget_position,

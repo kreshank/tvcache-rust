@@ -1,7 +1,7 @@
 """Versioned paper values beside clearly separate local replay summaries."""
 import matplotlib.pyplot as plt
 from common import (REFERENCES, Run, color, label, legend, main, num, ordered, percentage,
-                    read_csv, select_budget, aggregate_seeds, seed_errors, SEED_CAPTION)
+                    read_csv, select_budget, aggregate_seeds, seed_errors, seed_caption, workload_label)
 
 
 def render(args):
@@ -52,10 +52,10 @@ def render(args):
                         capsize=2, error_kw={"elinewidth": 1},
                         width=width, color=color(policy), label=label(policy))
         axes[1].set_xticks(range(len(workloads)),
-            [w.replace("_", "\n").replace("-seed-", "\nseed ") + "\n" +
+            [workload_label(w).replace(" ", "\n").replace("-seed-", "\nseed ") + "\n" +
              f"{num(next(r for r in summary if r['workload']==w), 'budget_mib'):g} MiB" for w in workloads],
             fontsize=8)
-        axes[1].set_title(f"Local: synthetic replay, {args.budget_position} nonzero capacity")
+        axes[1].set_title(f"Local: replay, {args.budget_position} nonzero capacity")
         axes[1].set_ylabel("Value hit rate over accesses" if metric == "hit_rate" else "Modeled total-tool-work speedup (×)")
         if metric == "hit_rate":
             for ax in axes:
@@ -66,7 +66,7 @@ def render(args):
                 ax.axhline(1, color="#777777", ls="-", lw=1)
         legend(fig, axes[1])
         figures.append(run.save(fig, f"paper/{metric}_context", exported,
-            SEED_CAPTION + "\n" +
+            seed_caption(summary) +
             "Paper: arxiv.org/html/2602.10986v1, §§4.1–4.3 / Table 2; transcribed summaries, no seed samples/error bars.\n"
             "Different workloads and estimators: contextual panels only. Local total-work speedup is NOT the paper's median tool-call speedup.",
             bottom=.25, top=.80, wspace=.30))

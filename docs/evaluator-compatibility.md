@@ -5,9 +5,14 @@ replay's four synthetic datasets and decision format. It can independently
 score every implemented Rust replay policy: original TTL/watermark, FIFO,
 linear, LRU, LFU, and persistent LFU via its linear configuration.
 
-## Reproduce
+This audit describes the November synthetic fixtures. See the
+[captured rollout workflow](real-trace-benchmark.md#evaluate-captured-rollouts)
+for current evaluations.
 
-From the repository root:
+## Reproduce the historical grid
+
+Check out the audit-era implementation (`a483917`) to run the original
+synthetic benchmark and capacity grid. From that checkout:
 
 ```sh
 cargo test
@@ -108,12 +113,11 @@ test does not cover all of its fork-bank, deletion-manager, or concurrency cases
 The sandbox lifecycle test includes a TTL leg and must run with
 `--eviction-policy=ttl_and_watermark`.
 
-## Remaining data dependency
+## Data dependency at the time of the audit
 
-Real TCG traces have not arrived. Ordered accesses with task/rollout IDs,
+The original audit predated the supplied rollout captures. Ordered accesses with task/rollout IDs,
 stateful prefixes, entry sizes, tool costs/runtimes, and snapshot measurements
 are needed to validate and calibrate the model. A final graph with aggregate
-hit counts cannot reconstruct the chronological stream. Offline-learned and
-online-adaptive policies are currently plans, not executable benchmarks.
+hit counts cannot reconstruct the chronological stream. The audit covered the policies available in its checkout.
 
 See [saved results](../results/compatibility-2026-11-07/README.md).

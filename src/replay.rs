@@ -527,7 +527,8 @@ pub async fn replay_observed(
                 }
                 report.evicted_entries += affected.len() as u64;
             }
-        } else {
+        } else if used > capacity {
+            // Replay entries do not expire, so a within-budget cache needs no enforcement.
             let enforce_started = Instant::now();
             let removed = ttl_and_watermark::enforce(Arc::clone(&cache), &config).await;
             report.original_enforcer_wall_ns += enforce_started.elapsed().as_nanos() as u64;
@@ -538,10 +539,14 @@ pub async fn replay_observed(
                 let mut live = BTreeSet::new();
                 for (task, handle) in handles {
                     let tcg = handle.lock().await;
-                    for (id, resident) in &residents {
-                        if id.task_id != task {
-                            continue;
-                        }
+                    let first = EntryId {
+                        task_id: task.clone(),
+                        node_id: String::new(),
+                    };
+                    for (id, resident) in residents
+                        .range(first..)
+                        .take_while(|(id, _)| id.task_id == task)
+                    {
                         let mut node = &tcg.root;
                         let exists = resident.meta.path.iter().all(|key| {
                             if let Some(child) = node.children.get(key) {

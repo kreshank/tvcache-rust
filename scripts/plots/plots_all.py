@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 import sys
 
-from common import ROOT, Run, parser, read_csv, eviction_cells
+from common import ORIGINAL, ROOT, Run, parser, read_csv, eviction_cells, num
 import plots_capacity
+import plots_epochs
 import plots_tradeoffs
 import plots_reconstruction
 import plots_snapshots
@@ -15,7 +16,7 @@ import plots_paper
 import plots_seed_summary
 
 PLOTS = {"seed_summary": plots_seed_summary, "capacity": plots_capacity, "tradeoffs": plots_tradeoffs,
-         "reconstruction": plots_reconstruction, "snapshots": plots_snapshots,
+         "reconstruction": plots_reconstruction, "epochs": plots_epochs, "snapshots": plots_snapshots,
          "scaling": plots_scaling, "paper": plots_paper}
 
 
@@ -39,7 +40,7 @@ def gallery(directory, figures, source, skipped, cells, policies=None):
         zero = sum(c["maximum_evictions"] == 0 for c in cells)
         pressure_note = (f"Eviction check: {zero} of {len(cells)} nonzero workload/capacity cells had zero evictions "
                          "across the selected policies. Such cells do not distinguish eviction strategies. "
-                         "This gallery only shows the input run named above; it does not automatically benchmark newly generated traces.")
+                         "The capacity audit reports each workload and budget.")
         markdown.extend([pressure_note, "", "[Capacity/eviction audit](capacity-audit.json)", ""])
     for path in figures:
         relative = path.relative_to(directory).as_posix()
@@ -89,25 +90,32 @@ def main():
     for source in sources:
         args.input, args.output = source, output_root / source.name
         figures, skipped = [], []
-        rows = read_csv(source / "summary.csv", ["engine"])
+        rows = read_csv(source / "summary.csv", ["engine", "workload", "policy", "budget_mib", "snapshots"])
+        selected = Run(args).rows
+        positive_budget = any(num(row, "budget_mib") > 0 for row in selected)
         for name, module in PLOTS.items():
             reason = None
             if name in args.skip:
                 reason = "requested"
-            elif name == "seed_summary" and not all(r.get("family") and r.get("seed") for r in rows):
+            elif name == "seed_summary" and not all(r.get("family") and r.get("seed") for r in selected):
                 reason = "family/seed columns absent"
             elif name == "scaling" and not (source / "load-summary.csv").exists():
                 reason = "load-summary.csv absent"
-            elif name == "snapshots" and not any(r["engine"] == "python-reference" for r in rows):
-                reason = "Python reference data absent"
-            elif name == "tradeoffs" and args.engine != "rust":
-                reason = "requires original Rust enforcer"
+            elif name == "snapshots" and not plots_snapshots.paired_rows(source, rows):
+                reason = "no paired Python reference runs on snapshot workloads"
+            elif name == "tradeoffs" and (args.engine != "rust"
+                    or not any(row["policy"] == ORIGINAL for row in selected)
+                    or not any(row["policy"] != ORIGINAL for row in selected)):
+                reason = "requires the original Rust enforcer and a comparison policy"
+            elif name == "epochs" and not (source / "epochs.csv").exists():
+                reason = "epochs.csv absent"
+            elif name not in {"scaling", "snapshots"} and not positive_budget:
+                reason = "no positive tested budget"
             if reason:
                 skipped.append(f"{name}: {reason}")
                 print(f"skip {name}: {reason}")
                 continue
             figures.extend(module.render(args))
-        selected = Run(args).rows
         gallery(args.output, figures, source, skipped, eviction_cells(selected), sorted({r["policy"] for r in selected}))
         print(f"Gallery: {args.output / 'index.html'}")
     output_root.mkdir(parents=True, exist_ok=True)

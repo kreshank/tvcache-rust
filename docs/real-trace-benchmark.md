@@ -7,6 +7,56 @@ policies and keep model seeds, task IDs, and the database revision in the run
 metadata. Live cache-on trials answer end-to-end questions such as GPU waiting
 and tool latency under concurrency.
 
+## Evaluate captured rollouts
+
+The default suite uses three fixed-weight inference captures from temperature-1
+rollouts. Place the workload directories next to the repository under
+`../tvcache-rollouts`, or pass `--rollouts-root DIR`. Each workload has a
+`replay/` directory containing `manifest.json`, `events.jsonl`, and
+`nodes.jsonl`. Only those exports are needed for evaluation.
+
+| Workload directory | Captured rollouts | Tool-call events | Unique nodes |
+| --- | ---: | ---: | ---: |
+| `skysql_temp1` | 32,000 | 115,744 | 66,332 |
+| `terminalbench_easy_temp1` | 4,480 | 21,189 | 16,587 |
+| `terminalbench_medium_temp1` | 8,640 | 42,617 | 35,662 |
+
+Replay reports count rollouts with at least one tool call. The manifest's
+legacy `tvcache-synthetic-v1` format identifier describes the shared replay
+schema. The source and capture configuration identify the workload.
+
+```sh
+cargo build --release --bin replay
+python3 -m tvcache_eval validate ../tvcache-rollouts/*/replay
+python3 scripts/benchmark_compatibility.py
+python3 scripts/plots/plots_all.py
+```
+
+The sweep starts every policy/budget run with an empty cache. It compares the
+Rust policies with independent Python scoring of their decisions and includes
+Python no-cache/LRU/LFU references with values and optional snapshots. The
+default budget grid includes 0 MiB and roughly 1/32, 1/8, 1/4, 1/2, and the
+whole unique-entry catalog, each rounded up to integer MiB. Use
+`--budgets-mib 0 2 8 32 64` to choose explicit budgets. Select one or more
+captures with `--datasets`, or supply replay directories with `--traces`.
+Use `--external-budget-mib` to cap snapshot storage separately from cache
+memory. With no cap, Python snapshot policies can retain the measured
+filesystem deltas as long as their handles fit in cache memory.
+
+Results go to `results/rollout-replay` by default. `summary.csv` covers
+capacity, hit rates, evictions, and modeled tool time. `epochs.csv` compares
+cache reuse by captured epoch, including unlimited exact-history references
+with carry-over and per-epoch resets. Decision logs and scoring reports sit
+under each workload and capacity. The graphs and their CSV exports go to
+`results/plots/rollout-replay`.
+
+SkyRL-SQL is read-only. Terminal-Bench adds stateful prefixes and recorded
+snapshot size, creation time, and restore time. Replay uses the runtime
+recorded for each unique node, including when that node is accessed again.
+Time savings model tool work and reconstruction, with zero default cache
+overheads. These captures have no tool prices. They model fixed-weight
+rollout replay and do not measure RL training wall time or GPU idle time.
+
 ## Capture on a GPU host
 
 The Python entry points run on a GPU workstation, inside a container, or in a

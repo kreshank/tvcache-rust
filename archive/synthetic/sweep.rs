@@ -1,6 +1,6 @@
 //! Budget sweep of every replay policy on the synthetic traces. Every run's decision
 //! log is checked with `check_decisions` before its CSV row is written.
-//! Run from the repository root: cargo run --release --bin sweep -- [OUTPUT_CSV]
+//! Run from the repository root: cargo run --release --example synthetic-sweep -- [OUTPUT_CSV]
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Write},

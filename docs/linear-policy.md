@@ -1,8 +1,8 @@
 # Naive linear TCG retention policy
 
 ```sh
-cargo run --bin replay -- data/synthetic/balanced linear 1
-cargo run --bin replay -- data/synthetic/balanced all 1 configs/linear-default.json
+cargo run --bin replay -- ../tvcache-rollouts/skysql_temp1/replay linear 8
+cargo run --bin replay -- ../tvcache-rollouts/skysql_temp1/replay all 8 configs/linear-default.json
 ```
 
 `all` runs original, FIFO, and linear independently. `both` retains its existing

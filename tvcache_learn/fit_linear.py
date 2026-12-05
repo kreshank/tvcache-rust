@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import budget_rule, ensure_replay, load_split, run_replay, score
+from .common import budget_rule, ensure_replay, load_split, run_replay, score, trace_stats
 from .train import LINEAR_WEIGHT_NAMES
 
 
@@ -43,7 +43,7 @@ def run_one(job):
         os.unlink(f.name)
     if objective == "hit":
         return report["hit_rate"]
-    ceiling = json.loads((Path(trace) / "summary.json").read_text())["repeat_tool_time_ms"]
+    ceiling = trace_stats(trace)["repeat_tool_time_ms"]
     saved = score(trace, mib, log)["tool_time_saved_ms"] if objective == "net" else report["gross_tool_ms_saved"]
     return saved / ceiling if ceiling else 0.0
 

@@ -12,8 +12,8 @@ import math
 from pathlib import Path
 from time import perf_counter
 
-ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("tracegen", ROOT / "data/synthetic/tracegen.py")
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("tracegen", ROOT / "archive/synthetic/tracegen.py")
 tracegen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tracegen)
 
