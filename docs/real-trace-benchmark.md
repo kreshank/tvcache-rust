@@ -72,6 +72,28 @@ Time savings model tool work and reconstruction, with zero default cache
 overheads. These captures have no tool prices. They model fixed-weight
 rollout replay and do not measure RL training wall time or GPU idle time.
 
+### Audit read-only SQL against a flat cache
+
+Use the same trace and byte budget for Rust tree LRU and a flat LRU keyed by
+task and SQL query. The audit reconstructs each logical charge from the
+serialized key, recorded result length, and 33 bytes of fixed fields. It
+compares hits, admissions, and ordered victim lists for every access.
+
+```sh
+cargo run --release --bin replay -- ../tvcache-rollouts/skysql_temp1/replay \
+  lru 32 --decisions=results/flat-sql-baseline/tree-32mib
+python3 -m scripts.benchmark_flat_sql ../tvcache-rollouts/skysql_temp1/replay 32 \
+  --tree-decisions results/flat-sql-baseline/tree-32mib/lru.decisions.jsonl \
+  --raw-steps ../tvcache-rollouts/skysql_temp1/raw/steps
+```
+
+For a short pressure test, use a 1 MiB budget and pass `--limit-events=8000`
+to both commands. If the raw capture is available, `--raw-steps` verifies
+call counts and UTF-8 result lengths for the full capture, including when
+the replay is limited to a prefix. The audit applies to read-only SQL traces
+with one fixed database per task. Its sizes are logical charges. Use live
+server RSS to measure heap and allocator overhead.
+
 ## Capture on a GPU host
 
 The Python entry points run on a GPU workstation, inside a container, or in a
