@@ -1,5 +1,6 @@
 """Plot measured replay phase costs and eviction latency by candidate count."""
 import argparse
+import csv
 from collections import defaultdict
 import json
 import math
@@ -62,6 +63,78 @@ def plot_workload(workload, runs, output):
     plt.close(fig)
 
 
+def summarize(runs):
+    cells = defaultdict(list)
+    for run in runs:
+        report = run["report"]
+        cells[run["workload"], run["budget_mib"], report["profile"]["backend"]].append(report)
+    summary = []
+    for (workload, budget, backend), reports in sorted(cells.items()):
+        profiles = [report["profile"] for report in reports]
+        evictions = [event["total_ns"] / 1000 for profile in profiles for event in profile["evictions"]]
+        row = dict(workload=workload, budget_mib=budget, backend=backend, runs=len(reports),
+                   requests_per_run=reports[0]["requests"], eviction_samples=len(evictions),
+                   setup_ms=median(p["setup_wall_ns"] / 1e6 for p in profiles),
+                   replay_ms=median(r["replay_wall_ns"] / 1e6 for r in reports),
+                   eviction_p50_us=percentile(evictions, .50),
+                   eviction_p95_us=percentile(evictions, .95),
+                   eviction_p99_us=percentile(evictions, .99))
+        gpu_runs = [[e["gpu"] for e in profile["evictions"] if "gpu" in e] for profile in profiles]
+        for field in ("upload_bytes", "download_bytes", "upload_ms", "kernel_ms",
+                      "download_ms", "pack_ns", "wait_ns"):
+            row[field] = (median(sum(event[field] for event in events) for events in gpu_runs)
+                          if any(gpu_runs) or backend.startswith("gpu-") else None)
+        summary.append(row)
+    return summary
+
+
+def plot_comparison(workload, rows, output):
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    runtime, latency, transfer, device = axes.flat
+    for backend in dict.fromkeys(row["backend"] for row in rows):
+        group = [row for row in rows if row["backend"] == backend]
+        budgets = [row["budget_mib"] for row in group]
+        runtime.plot(budgets, [row["replay_ms"] for row in group], "o-", label=backend)
+        latency.plot(budgets, [row["eviction_p95_us"] for row in group], "o-", label=backend)
+        if backend.startswith("gpu-"):
+            transfer.plot(budgets, [row["upload_bytes"] / (1024 ** 2) for row in group],
+                          "o-", label=backend)
+            for field, label, style in (("upload_ms", "H2D", "-"), ("kernel_ms", "device", "--"),
+                                         ("download_ms", "D2H", ":")):
+                device.plot(budgets, [row[field] for row in group], "o" + style,
+                            label=f"{backend} · {label}")
+    for ax, ylabel in zip(axes.flat, ("Replay loop (ms)", "Eviction p95 (µs)",
+                                     "Host-to-device payload (MiB)", "CUDA stream time (ms)")):
+        ax.set_xlabel("Tool-cache budget (MiB)")
+        ax.set_ylabel(ylabel)
+        ax.grid(alpha=.2)
+        if ax.lines:
+            ax.legend(fontsize=8)
+        else:
+            ax.text(.5, .5, "No GPU runs", transform=ax.transAxes, ha="center")
+    fig.suptitle(f"Replay backend comparison · {workload}")
+    fig.tight_layout()
+    fig.savefig(output / f"{workload}-comparison.png", dpi=160)
+    plt.close(fig)
+
+
+def write_plots(data, output):
+    output.mkdir(parents=True, exist_ok=True)
+    workloads = defaultdict(list)
+    for run in data["runs"]:
+        workloads[run["workload"]].append(run)
+    summary = summarize(data["runs"])
+    if not summary:
+        raise ValueError("benchmark has no runs")
+    with (output / "summary.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
+        writer.writeheader()
+        writer.writerows(summary)
+    for workload, runs in workloads.items():
+        plot_workload(workload, runs, output)
+        plot_comparison(workload, [row for row in summary if row["workload"] == workload], output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmark", type=Path)
@@ -70,12 +143,7 @@ def main():
     data = json.loads(args.benchmark.read_text())
     if data.get("format") != "tvcache-hierarchy-v1":
         parser.error("expected a hierarchy benchmark JSON")
-    args.output.mkdir(parents=True, exist_ok=True)
-    workloads = defaultdict(list)
-    for run in data["runs"]:
-        workloads[run["workload"]].append(run)
-    for workload, runs in workloads.items():
-        plot_workload(workload, runs, args.output)
+    write_plots(data, args.output)
 
 
 if __name__ == "__main__":

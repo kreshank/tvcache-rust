@@ -245,3 +245,12 @@ including the initial weights upload, is in the setup timing. Device
 allocation or growth during replay is included in host selection time.
 The direct runner records CPU fallback after a GPU failure. The benchmark
 rejects fallback runs and requires decision parity for each cell.
+
+Run `scripts/plots/plots_hierarchy.py` on the resulting benchmark JSON.
+The phase plot groups eviction p95 by candidate count. The comparison plot
+shows replay time, eviction p95, transfer volume, and CUDA stream times
+across cache budgets. Its CSV also reports setup time, p50/p99 eviction
+latency, host packing and synchronization time, and the number of eviction
+samples. Zero-eviction runs have no eviction percentiles. Use the compact
+CPU and resident GPU curves at comparable candidate counts to assess any
+crossover.

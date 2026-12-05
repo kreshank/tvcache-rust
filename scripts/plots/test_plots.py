@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 from common import (ORIGINAL, Run, num, read_csv, select_budget, eviction_cells,
                     capacity_axis, zero_capacity_control, aggregate_seeds, seed_errors,
                     LEARNED_POLICIES, color, line_style)
+from plots_hierarchy import summarize, write_plots
 from plots_epochs import render as render_epochs
 from plots_seed_summary import render as render_seed_summary
 
@@ -231,6 +232,36 @@ class PlotTests(unittest.TestCase):
             capacity_rows = read_csv(gallery / "rust-snapshots-off/capacity/hit_rate.csv", ["display_role"])
             self.assertTrue(any(r["display_role"] == "off-axis zero control" for r in capacity_rows))
         self.assertTrue((self.root / "plots/index.html").exists())
+
+
+class HierarchyPlotTests(unittest.TestCase):
+    def test_cpu_gpu_comparison_keeps_no_eviction_cases(self):
+        def run(backend, budget):
+            gpu = dict(upload_bytes=96, download_bytes=8, upload_ms=.01, kernel_ms=.02,
+                       download_ms=.01, pack_ns=100, wait_ns=40000)
+            samples = []
+            if budget == 1:
+                samples.append(dict(candidate_count=2, selection_ns=1000, total_ns=2000))
+                if backend.startswith("gpu-"):
+                    samples[0]["gpu"] = gpu
+            return dict(workload="test", budget_mib=budget, report=dict(
+                requests=10, replay_wall_ns=20000, candidate_build_wall_ns=0,
+                profile=dict(backend=backend, setup_wall_ns=50, metadata_wall_ns=100,
+                             evictions=samples)))
+
+        runs = [run(backend, budget) for budget in (1, 33)
+                for backend in ("cpu-reference", "cpu-compact", "gpu-upload", "gpu-resident")]
+        rows = {(row["backend"], row["budget_mib"]): row for row in summarize(runs)}
+        self.assertEqual(rows["gpu-resident", 1]["upload_bytes"], 96)
+        self.assertEqual(rows["cpu-compact", 1]["eviction_p99_us"], 2)
+        self.assertIsNone(rows["cpu-compact", 1]["upload_bytes"])
+        self.assertIsNone(rows["gpu-resident", 33]["eviction_p95_us"])
+        self.assertEqual(rows["gpu-resident", 33]["upload_bytes"], 0)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            write_plots({"runs": runs}, output)
+            self.assertEqual({f.name for f in output.iterdir()},
+                             {"summary.csv", "test-comparison.png", "test-phases.png"})
 
 
 if __name__ == "__main__":
