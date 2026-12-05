@@ -69,6 +69,13 @@ impl TraceCatalog {
         Ok(Self(nodes))
     }
 
+    // Stable tie-breaking ranks encode ID order only.
+    pub(crate) fn sorted_ids(&self) -> Vec<EntryId> {
+        let mut ids: Vec<_> = self.0.keys().cloned().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Resolve only an observed request, avoiding exposure of future graph nodes.
     /// Cost fields are fixture estimates; live replay must supply past estimates.
     pub fn resolve(&self, event: &AccessRecord) -> io::Result<(EntryMeta, AccessContext)> {

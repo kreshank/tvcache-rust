@@ -73,7 +73,7 @@ pub fn bounded(value: f64, scale: f64) -> f64 {
     }
 }
 
-fn recent(age: Option<u64>) -> f64 {
+pub(crate) fn recency(age: Option<u64>) -> f64 {
     age.map_or(0.0, |age| 100.0 / (100.0 + age as f64))
 }
 
@@ -114,14 +114,14 @@ pub fn basic(candidate: &EvictionCandidate<'_>) -> [f64; 9] {
     let e = candidate.root;
     [
         bounded(f.access_count_before as f64, 1.0),
-        recent(f.events_since_last_access),
+        recency(f.events_since_last_access),
         bounded(e.runtime_ms.unwrap_or(0.0), 1000.0),
         bounded(e.tool_cost_usd.unwrap_or(0.0), 0.001),
         1024.0 / (1024.0 + candidate.reclaimable.resident_bytes as f64),
         bounded(e.depth as f64, 1.0),
         bounded(f.observed_children_before as f64, 1.0),
         bounded(f.subtree_access_count_before as f64, 1.0),
-        recent(f.events_since_subtree_access),
+        recency(f.events_since_subtree_access),
     ]
 }
 

@@ -8,7 +8,7 @@ use tvcache::{
         mlp::{Activation, Layer, MlpModel, MlpPolicy, Output, FORMAT},
         synthetic::*,
     },
-    replay::{check_decisions, replay, replay_observed},
+    replay::{check_decisions, replay, replay_mlp, replay_observed},
 };
 
 fn trace(name: &str) -> (TraceCatalog, Vec<AccessRecord>) {
@@ -173,4 +173,29 @@ async fn candidate_sampling_is_reproducible_and_stays_legal() {
     let mut zero = model.clone();
     zero.max_candidates = Some(0);
     assert!(MlpPolicy::new(zero).is_err());
+}
+
+#[tokio::test]
+async fn compact_replay_matches_reference_with_subtrees_and_equal_scores() {
+    let (catalog, events) = trace("balanced");
+    for weights in [weights(), LinearWeights {
+        frequency: 0.0, recency: 0.0, runtime: 0.0, dollar_cost: 0.0,
+        inverse_size: 0.0, depth: 0.0, branching: 0.0, subtree_frequency: 0.0,
+        subtree_recency: 0.0,
+    }] {
+        let run = |compact| replay_mlp(
+            &catalog, &events, 1, MlpPolicy::new(linear_as_mlp(&weights)).unwrap(),
+            compact, true,
+        );
+        let reference = run(false).await.unwrap();
+        let compact = run(true).await.unwrap();
+        check_decisions(&compact, &catalog, &events).unwrap();
+        assert!(reference.evicted_entries > 0);
+        assert_eq!(reference.decisions, compact.decisions);
+        assert_eq!(reference.candidates_scored, compact.candidates_scored);
+        assert_eq!(compact.candidate_build_wall_ns, 0);
+        let profile = compact.profile.unwrap();
+        assert!(profile.metadata_rows_refreshed > 0);
+        assert!(profile.evictions.iter().all(|e| e.total_ns >= e.selection_ns));
+    }
 }

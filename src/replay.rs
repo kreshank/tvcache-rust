@@ -1,4 +1,7 @@
 //! Result-only replay using the actual server graph and original enforcer.
+mod compact;
+
+use compact::CompactCandidates;
 use crate::{
     eviction::{ttl_and_watermark, EvictionPolicyConfig, EvictionPolicyName},
     policy::{synthetic::*, *},
@@ -15,7 +18,7 @@ use tokio::sync::Mutex;
 
 /// One decision per event, in tvcache_eval's `Decision` format so
 /// `python3 -m tvcache_eval score` can check and rescore a run.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct DecisionRecord {
     pub event_index: u64,
     pub node_id: String,
@@ -53,8 +56,35 @@ pub struct ReplayReport {
     pub apply_eviction_wall_ns: u64,
     /// Includes candidate selection and removal in the original enforcer.
     pub original_enforcer_wall_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ReplayProfile>,
     #[serde(skip)]
     pub decisions: Vec<DecisionRecord>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReplayProfile {
+    pub backend: &'static str,
+    pub setup_wall_ns: u64,
+    pub admission_wall_ns: u64,
+    pub metadata_wall_ns: u64,
+    pub metadata_rows_refreshed: u64,
+    pub evictions: Vec<EvictionTiming>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EvictionTiming {
+    pub victim: EntryId,
+    pub candidate_count: usize,
+    pub candidates_scored: usize,
+    pub preparation_ns: u64,
+    pub selection_ns: u64,
+    pub removal_ns: u64,
+    pub total_ns: u64,
+}
+
+fn elapsed(start: Instant) -> u64 {
+    start.elapsed().as_nanos() as u64
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -277,6 +307,42 @@ pub trait EvictionObserver {
     ) -> io::Result<()>;
 }
 
+fn select_reference(
+    residents: &BTreeMap<EntryId, Resident>,
+    history: &history::ObservedHistory,
+    incoming: &EntryMeta,
+    context: &CacheContext,
+    policy: &mut dyn CachePolicy,
+    observer: &mut Option<&mut dyn EvictionObserver>,
+    report: &mut ReplayReport,
+) -> io::Result<(EntryId, usize, u64)> {
+    let started = Instant::now();
+    let roots: Vec<_> = residents.values().collect();
+    let features: Vec<_> = roots.iter()
+        .map(|r| history.features(&r.meta, context.access))
+        .collect();
+    let candidates: Vec<_> = roots.iter().zip(&features)
+        .map(|(root, features)| EvictionCandidate {
+            root: &root.meta,
+            affected: &root.affected,
+            reclaimable: MemoryCharge {
+                resident_bytes: root.subtree_bytes,
+                external_snapshot_bytes: 0,
+            },
+            features,
+        })
+        .collect();
+    let preparation = elapsed(started);
+    report.candidate_build_wall_ns += preparation;
+    let index = timed(report, || policy.choose_victim(Some(incoming), &candidates, context))
+        .ok_or_else(|| invalid("policy declined eviction while over capacity"))?;
+    let candidate = candidates.get(index).ok_or_else(|| invalid("invalid victim index"))?;
+    if let Some(observer) = observer {
+        observer.observe(context, incoming, &candidates, index)?;
+    }
+    Ok((candidate.root.id.clone(), candidates.len(), preparation))
+}
+
 /// None selects the original enforcer. Both modes enforce after insertion and
 /// report transient overshoot. Snapshot costs and TTLs are intentionally disabled.
 pub async fn replay(
@@ -294,9 +360,35 @@ pub async fn replay_observed(
     catalog: &TraceCatalog,
     events: &[AccessRecord],
     capacity_mib: u32,
+    policy: Option<Box<dyn CachePolicy>>,
+    observer: Option<&mut dyn EvictionObserver>,
+) -> io::Result<ReplayReport> {
+    replay_impl(catalog, events, capacity_mib, policy, observer, None, false).await
+}
+
+pub async fn replay_mlp(
+    catalog: &TraceCatalog,
+    events: &[AccessRecord],
+    capacity_mib: u32,
+    policy: mlp::MlpPolicy,
+    compact: bool,
+    profile: bool,
+) -> io::Result<ReplayReport> {
+    let compact = compact.then(|| policy.model().clone());
+    replay_impl(catalog, events, capacity_mib, Some(Box::new(policy)), None, compact, profile).await
+}
+
+async fn replay_impl(
+    catalog: &TraceCatalog,
+    events: &[AccessRecord],
+    capacity_mib: u32,
     mut policy: Option<Box<dyn CachePolicy>>,
     mut observer: Option<&mut dyn EvictionObserver>,
+    compact_model: Option<mlp::MlpModel>,
+    profile: bool,
 ) -> io::Result<ReplayReport> {
+    let setup_started = Instant::now();
+    let mut compact = compact_model.map(|model| CompactCandidates::new(catalog, model)).transpose()?;
     let config = EvictionPolicyConfig::new(
         EvictionPolicyName::TtlAndWatermark,
         capacity_mib,
@@ -336,6 +428,14 @@ pub async fn replay_observed(
         candidates_scored: 0,
         apply_eviction_wall_ns: 0,
         original_enforcer_wall_ns: 0,
+        profile: profile.then(|| ReplayProfile {
+            backend: if compact.is_some() { "cpu-compact" } else { "cpu-reference" },
+            setup_wall_ns: elapsed(setup_started),
+            admission_wall_ns: 0,
+            metadata_wall_ns: 0,
+            metadata_rows_refreshed: 0,
+            evictions: Vec::new(),
+        }),
         decisions: Vec::new(),
     };
     let started = Instant::now();
@@ -372,6 +472,20 @@ pub async fn replay_observed(
             });
         }
         history.observe(&entry, access);
+        if let Some(rows) = &mut compact {
+            let started = Instant::now();
+            let mut refreshed = 0;
+            for id in history.ancestors(&entry) {
+                if let Some(root) = residents.get(&id) {
+                    rows.refresh(root, &history, access);
+                    refreshed += 1;
+                }
+            }
+            if let Some(profile) = &mut report.profile {
+                profile.metadata_wall_ns += elapsed(started);
+                profile.metadata_rows_refreshed += refreshed;
+            }
+        }
         report.requests += 1;
         report.decisions.push(DecisionRecord {
             event_index: access.event_index,
@@ -429,9 +543,12 @@ pub async fn replay_observed(
                 resident_bytes: entry.cache_entry_bytes,
                 external_snapshot_bytes: 0,
             };
-            if timed(&mut report, || p.admission(&entry, charge, &context(used)))
-                == AdmissionDecision::Bypass
-            {
+            let before = report.policy_ns;
+            let admission = timed(&mut report, || p.admission(&entry, charge, &context(used)));
+            if let Some(profile) = &mut report.profile {
+                profile.admission_wall_ns += report.policy_ns - before;
+            }
+            if admission == AdmissionDecision::Bypass {
                 report.bypassed_by_policy += 1;
                 continue;
             }
@@ -464,45 +581,47 @@ pub async fn replay_observed(
             timed(&mut report, || p.on_insert(&entry, &context(used)));
         }
         report.decisions.last_mut().unwrap().admit = true;
-        register_resident(&mut residents, entry.clone(), history.ancestors(&entry));
+        let ancestors = history.ancestors(&entry);
+        register_resident(&mut residents, entry.clone(), ancestors.clone());
+        if let Some(rows) = &mut compact {
+            let started = Instant::now();
+            for id in &ancestors {
+                if let Some(root) = residents.get(id) {
+                    rows.refresh(root, &history, access);
+                    if let Some(profile) = &mut report.profile {
+                        profile.metadata_rows_refreshed += 1;
+                    }
+                }
+            }
+            if let Some(profile) = &mut report.profile {
+                profile.metadata_wall_ns += elapsed(started);
+            }
+        }
         report.peak_bytes_before_enforcement = report.peak_bytes_before_enforcement.max(used);
         if let Some(p) = policy.as_mut() {
             while used > capacity {
-                let build_started = Instant::now();
-                let roots: Vec<_> = residents.values().collect();
-                let features: Vec<_> = roots
-                    .iter()
-                    .map(|r| history.features(&r.meta, access))
-                    .collect();
-                let candidates: Vec<_> = roots
-                    .iter()
-                    .zip(&features)
-                    .map(|(root, features)| EvictionCandidate {
-                        root: &root.meta,
-                        affected: &root.affected,
-                        reclaimable: MemoryCharge {
-                            resident_bytes: root.subtree_bytes,
-                            external_snapshot_bytes: 0,
-                        },
-                        features,
-                    })
-                    .collect();
-                report.candidate_build_wall_ns += build_started.elapsed().as_nanos() as u64;
-                report.candidates_scored += candidates.len() as u64;
-                let index = timed(&mut report, || {
-                    p.choose_victim(Some(&entry), &candidates, &context(used))
-                })
-                .ok_or_else(|| invalid("policy declined eviction while over capacity"))?;
-                let candidate = candidates
-                    .get(index)
-                    .ok_or_else(|| invalid("invalid victim index"))?;
-                if let Some(o) = observer.as_mut() {
-                    o.observe(&context(used), &entry, &candidates, index)?;
-                }
+                let decision_started = report.profile.as_ref().map(|_| Instant::now());
+                let selection_before = report.policy_ns;
+                let (root, candidate_count, preparation_ns) = if let Some(rows) = &mut compact {
+                    let id = timed(&mut report, || rows.choose(access.event_index))
+                        .ok_or_else(|| invalid("compact scorer found no victim"))?;
+                    (&residents[id], rows.len(), 0)
+                } else {
+                    let (id, count, preparation) = select_reference(
+                        &residents, &history, &entry, &context(used), p.as_mut(),
+                        &mut observer, &mut report,
+                    )?;
+                    (&residents[&id], count, preparation)
+                };
+                let selection_ns = report.policy_ns - selection_before;
+                let candidates_scored = p.candidates_scored(candidate_count);
+                report.candidates_scored += candidates_scored as u64;
                 let apply_started = Instant::now();
-                let root = candidate.root.clone();
-                let affected = candidate.affected.to_vec();
-                let bytes = candidate.reclaimable.resident_bytes;
+                let meta = root.meta.clone();
+                let affected = root.affected.clone();
+                let bytes = root.subtree_bytes;
+                let surviving_ancestors = compact.as_ref().map(|_| root.ancestors.clone());
+                let root = meta;
                 let tcg_handle = { cache.lock().await.peek_tcg(&root.id.task_id).unwrap() };
                 let mut tcg = tcg_handle.lock().await;
                 let mut parent = &mut tcg.root;
@@ -519,13 +638,37 @@ pub async fn replay_observed(
                 report.apply_eviction_wall_ns += apply_started.elapsed().as_nanos() as u64;
                 for id in &affected {
                     unregister_resident(&mut residents, id);
+                    if let Some(rows) = &mut compact {
+                        rows.remove(id);
+                    }
                     timed(&mut report, || {
                         p.on_remove(id, RemovalReason::Capacity, &context(used))
                     });
                     let decision = report.decisions.last_mut().unwrap();
                     decision.evict.push(id.node_id.clone());
                 }
+                if let (Some(rows), Some(ancestors)) = (&mut compact, surviving_ancestors) {
+                    for id in &ancestors {
+                        if let Some(root) = residents.get(id) {
+                            rows.refresh(root, &history, access);
+                            if let Some(profile) = &mut report.profile {
+                                profile.metadata_rows_refreshed += 1;
+                            }
+                        }
+                    }
+                }
                 report.evicted_entries += affected.len() as u64;
+                if let (Some(profile), Some(started)) = (&mut report.profile, decision_started) {
+                    profile.evictions.push(EvictionTiming {
+                        victim: root.id,
+                        candidate_count,
+                        candidates_scored,
+                        preparation_ns,
+                        selection_ns,
+                        removal_ns: elapsed(apply_started),
+                        total_ns: elapsed(started),
+                    });
+                }
             }
         } else if used > capacity {
             // Replay entries do not expire, so a within-budget cache needs no enforcement.

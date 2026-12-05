@@ -164,6 +164,10 @@ impl MlpPolicy {
         Self::new(serde_json::from_reader(reader).map_err(|e| e.to_string())?)
     }
 
+    pub(crate) fn model(&self) -> &MlpModel {
+        &self.model
+    }
+
     pub fn score(&self, candidate: &EvictionCandidate<'_>, context: &CacheContext) -> f64 {
         let raw = self
             .model
@@ -236,6 +240,10 @@ impl CachePolicy for MlpPolicy {
             })
             .map(|(.., i)| i)
     }
+    fn candidates_scored(&self, candidates: usize) -> usize {
+        self.model.max_candidates.map_or(candidates, |k| k.min(candidates))
+    }
+
     fn on_insert(&mut self, _: &EntryMeta, _: &CacheContext) {}
     fn on_remove(&mut self, _: &EntryId, _: RemovalReason, _: &CacheContext) {}
 }

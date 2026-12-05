@@ -156,6 +156,11 @@ pub trait CachePolicy: Send {
         context: &CacheContext,
     ) -> Option<usize>;
 
+    /// Number considered by victim selection, including policy-specific sampling.
+    fn candidates_scored(&self, candidates: usize) -> usize {
+        candidates
+    }
+
     fn on_insert(&mut self, entry: &EntryMeta, context: &CacheContext);
 
     /// Called for EVERY removed entry, including descendants of a removed root.

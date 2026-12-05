@@ -13,10 +13,10 @@ use tvcache::{
         synthetic::*,
         CachePolicy,
     },
-    replay::{replay, replay_observed, ReplayReport},
+    replay::{replay, replay_mlp, replay_observed, ReplayReport},
 };
 
-const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY_MIB [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
+const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY_MIB [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--backend=cpu-reference|cpu-compact] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,6 +25,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut per_eviction = 32usize;
     let mut dump_seed = 0u64;
     let mut dump_affected = false;
+    let mut backend = "cpu-reference".to_owned();
+    let mut profile = false;
+    let mut limit_events: Option<usize> = None;
     let mut args = Vec::new();
     for arg in std::env::args().skip(1) {
         if let Some(dir) = arg.strip_prefix("--decisions=") {
@@ -35,6 +38,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             per_eviction = k.parse()?;
         } else if let Some(n) = arg.strip_prefix("--dump-seed=") {
             dump_seed = n.parse()?;
+        } else if let Some(value) = arg.strip_prefix("--backend=") {
+            backend = value.to_owned();
+        } else if let Some(value) = arg.strip_prefix("--limit-events=") {
+            limit_events = Some(value.parse()?);
+        } else if arg == "--profile" {
+            profile = true;
         } else if arg == "--dump-affected" {
             dump_affected = true;
         } else {
@@ -55,6 +64,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if dump_path.is_some() && matches!(mode, "original" | "both" | "all") {
         return Err("--dump-candidates needs exactly one non-original policy".into());
     }
+    if !matches!(backend.as_str(), "cpu-reference" | "cpu-compact")
+        || ((profile || backend != "cpu-reference") && (mode != "mlp" || dump_path.is_some()))
+    {
+        return Err("--backend and --profile require MLP replay without candidate dumps".into());
+    }
     let dir = PathBuf::from(&args[0]);
     let capacity: u32 = args[2].parse()?;
     let weights: LinearWeights = match args.get(3) {
@@ -68,8 +82,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("unsupported trace format".into());
     }
     let catalog = TraceCatalog::read(BufReader::new(File::open(dir.join("nodes.jsonl"))?))?;
-    let events: Vec<AccessRecord> =
+    let mut events: Vec<AccessRecord> =
         read_jsonl(BufReader::new(File::open(dir.join("events.jsonl"))?))?;
+    if let Some(limit) = limit_events {
+        events.truncate(limit);
+    }
     if let Some(path) = dump_path {
         let policy: Box<dyn CachePolicy> = match mode {
             "fifo" => Box::new(FifoPolicy::default()),
@@ -121,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if mode == "mlp" {
         let mlp = MlpPolicy::from_json(BufReader::new(File::open(&args[3])?))?;
-        reports.push(replay(&catalog, &events, capacity, Some(Box::new(mlp))).await?);
+        reports.push(replay_mlp(&catalog, &events, capacity, mlp, backend == "cpu-compact", profile).await?);
     }
     write_decisions(decisions_dir.as_deref(), &reports)?;
     serde_json::to_writer_pretty(io::stdout().lock(), &reports)?;
