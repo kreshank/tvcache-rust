@@ -99,4 +99,5 @@ unique bytes, in KiB (`replay ... 512KiB`). Results: `results/admission-sql/`
 - Policy time grows with model size times resident candidates. A 128-128-64 network
   measured about 0.5 ms per request on `memory_pressure`. Candidate sampling inside
   the policy is the planned fix if this matters.
-- Replay budgets are whole MiB, so very small traces get coarse budgets.
+- Replay budgets accept KiB (`512KiB`) for small traces; the original enforcer
+  still needs whole MiB.
