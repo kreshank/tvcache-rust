@@ -1,0 +1,7 @@
+{
+  "_comment": "Terminal-Bench easy terminalbench_easy_temp1 split by task (seed 0, 0.6/0.1/0.3). Make with: python -m tvcache_learn.split_trace TBENCH_EASY/replay runs/tbench-easy-split",
+  "train": ["../../runs/tbench-easy-split/train"],
+  "val": ["../../runs/tbench-easy-split/val"],
+  "test": ["../../runs/tbench-easy-split/test"],
+  "budget_fractions": [0.02, 0.05, 0.10, 0.25]
+}

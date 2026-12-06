@@ -1,0 +1,7 @@
+{
+  "_comment": "Terminal-Bench medium terminalbench_medium_temp1 split by task (seed 0, 0.6/0.1/0.3). Make with: python -m tvcache_learn.split_trace TBENCH_MEDIUM/replay runs/tbench-medium-split",
+  "train": ["../../runs/tbench-medium-split/train"],
+  "val": ["../../runs/tbench-medium-split/val"],
+  "test": ["../../runs/tbench-medium-split/test"],
+  "budget_fractions": [0.02, 0.05, 0.10, 0.25]
+}

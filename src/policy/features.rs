@@ -125,6 +125,12 @@ pub fn basic(candidate: &EvictionCandidate<'_>) -> [f64; 9] {
     ]
 }
 
+/// Shortest-form f32 values joined by commas, for JSONL dumps (training runs
+/// in f32; serde_json would widen every number to f64).
+pub fn f32_list(x: &[f64]) -> String {
+    x.iter().map(|v| (*v as f32).to_string()).collect::<Vec<_>>().join(",")
+}
+
 pub fn rich(candidate: &EvictionCandidate<'_>, context: &CacheContext) -> Vec<f64> {
     let f = candidate.features;
     let e = candidate.root;
