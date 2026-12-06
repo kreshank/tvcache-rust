@@ -1,5 +1,6 @@
 //! Reusable policy contracts and trace adapters for experiments.
 pub mod candidates;
+pub mod engine;
 pub mod policy;
 pub mod replay;
 // Share server components with controlled replay experiments.

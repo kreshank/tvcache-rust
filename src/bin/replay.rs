@@ -12,7 +12,7 @@ use tvcache::{
         linear::{LinearPolicy, LinearWeights},
         mlp::MlpPolicy,
         synthetic::*,
-        CachePolicy,
+        from_spec, CachePolicy,
     },
     replay::{replay_bytes, replay_mlp_bytes, ReplayBackend, ReplayReport},
 };
@@ -127,15 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(Box::new(Admitted::new(policy, gate)))
     };
     if let Some(path) = dump_path {
-        let policy: Box<dyn CachePolicy> = match mode {
-            "fifo" => Box::new(FifoPolicy::default()),
-            "linear" => Box::new(linear),
-            "lru" => Box::new(ClassicPolicy::lru()),
-            "lfu" => Box::new(ClassicPolicy::lfu()),
-            "mlp" => Box::new(MlpPolicy::from_json(BufReader::new(File::open(&args[3])?))?),
-            _ => unreachable!(),
-        };
-        let policy = gated(policy)?;
+        let policy = gated(from_spec(mode, args.get(3).map(String::as_str))?)?;
         let header = serde_json::json!({
             "trace": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
             "trace_dir": dir,

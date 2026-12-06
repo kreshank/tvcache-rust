@@ -167,3 +167,28 @@ pub trait CachePolicy: Send {
     /// Called for EVERY removed entry, including descendants of a removed root.
     fn on_remove(&mut self, id: &EntryId, reason: RemovalReason, context: &CacheContext);
 }
+
+/// Build a policy by name; `file` is linear weights (optional) or an MLP model (required).
+pub fn from_spec(mode: &str, file: Option<&str>) -> Result<Box<dyn CachePolicy>, String> {
+    let open = |path: &str| {
+        std::fs::File::open(path)
+            .map(std::io::BufReader::new)
+            .map_err(|e| format!("{path}: {e}"))
+    };
+    Ok(match (mode, file) {
+        ("fifo", None) => Box::new(fifo::FifoPolicy::default()),
+        ("lru", None) => Box::new(classic::ClassicPolicy::lru()),
+        ("lfu", None) => Box::new(classic::ClassicPolicy::lfu()),
+        ("linear", file) => {
+            let weights = match file {
+                Some(path) => serde_json::from_reader(open(path)?).map_err(|e| e.to_string())?,
+                None => linear::LinearWeights::default(),
+            };
+            Box::new(linear::LinearPolicy::new(weights)?)
+        }
+        ("mlp", Some(path)) => Box::new(mlp::MlpPolicy::from_json(open(path)?)?),
+        ("mlp", None) => return Err("mlp needs a model file".into()),
+        ("fifo" | "lru" | "lfu", Some(_)) => return Err(format!("{mode} takes no policy file")),
+        _ => return Err(format!("unknown policy {mode:?}")),
+    })
+}
