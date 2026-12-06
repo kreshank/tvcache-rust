@@ -1,6 +1,6 @@
 use crate::{
     eviction::{EvictionPolicyConfig, EvictionResult},
-    tcg::Node,
+    tcg::{Node, ToolCallGraph},
     tvcache::TVCache,
     types::{CacheSharedObject, CacheSnapshotObject},
     utils,
@@ -41,19 +41,63 @@ fn has_node_expired(node: &Node) -> bool {
     return node.ttl_present && (node.inserted_at_seconds + (node.ttl as u64) < now_seconds);
 }
 
-fn prune_expired_recursive(node: &mut Node, eviction_result: &mut EvictionResult) {
-    node.children.retain(|_, child| {
-        if has_node_expired(child) {
+fn prune_expired_recursive(
+    node: &mut Node,
+    eviction_result: &mut EvictionResult,
+    path: &mut Vec<String>,
+    removed_roots: &mut Vec<Vec<String>>,
+) {
+    node.children.retain(|key, child| {
+        path.push(key.clone());
+        let expired = has_node_expired(child);
+        if expired {
             let eviction_result_child = get_stats_of_removed_node(child);
 
             eviction_result.update(eviction_result_child);
-
-            false
+            removed_roots.push(path.clone());
         } else {
-            prune_expired_recursive(child, eviction_result);
-            true
+            prune_expired_recursive(child, eviction_result, path, removed_roots);
         }
+        path.pop();
+        !expired
     });
+}
+
+/// Remove expired subtrees from one graph and queue their sandboxes; returns the
+/// removed subtree roots so a live policy can forget them.
+pub fn prune_expired(tcg: &mut ToolCallGraph) -> (EvictionResult, Vec<Vec<String>>) {
+    let mut result = EvictionResult::default();
+    let mut removed_roots = Vec::new();
+
+    prune_expired_recursive(&mut tcg.root, &mut result, &mut Vec::new(), &mut removed_roots);
+
+    tcg.number_of_nodes -= result.nodes_removed;
+    tcg.number_of_sandboxes -= result.sandboxes_removed;
+    tcg.size_in_bytes -= result.size_removed_in_bytes;
+
+    // The trie nodes are gone, but the actual sandboxes are only deleted once
+    // the deletion loop drains them with a zero reference count.
+    tcg.add_reclaimable_sandboxes(&result.sandbox_ids_removed);
+
+    (result, removed_roots)
+}
+
+/// Remove the subtree at `path` and queue its sandboxes for deletion.
+pub fn remove_subtree(tcg: &mut ToolCallGraph, path: &[String]) -> Option<EvictionResult> {
+    let (key, parent_path) = path.split_last()?;
+    let parent_node = find_parent_node_mut(&mut tcg.root, parent_path)?;
+    let removed_node = parent_node.children.remove(key)?;
+    let result = get_stats_of_removed_node(&removed_node);
+
+    tcg.number_of_nodes -= result.nodes_removed;
+    tcg.number_of_sandboxes -= result.sandboxes_removed;
+    tcg.size_in_bytes -= result.size_removed_in_bytes;
+
+    // The trie node is gone, but the actual sandbox is only deleted once the
+    // deletion loop drains it with a zero reference count.
+    tcg.add_reclaimable_sandboxes(&result.sandbox_ids_removed);
+
+    Some(result)
 }
 
 fn get_high_watermark_size_in_bytes(config: &EvictionPolicyConfig) -> u64 {
@@ -140,25 +184,13 @@ async fn prune_cache_to_fit(
         };
 
         let mut tcg = tcg.lock().await;
-        let Some(parent_node) = find_parent_node_mut(&mut tcg.root, &candidate.parent_path) else {
+        let mut path = candidate.parent_path;
+        path.push(candidate.child_key);
+        let Some(candidate_result) = remove_subtree(&mut tcg, &path) else {
             continue;
         };
 
-        let Some(removed_node) = parent_node.children.remove(&candidate.child_key) else {
-            continue;
-        };
-
-        let candidate_result = get_stats_of_removed_node(&removed_node);
         size_evicted_in_bytes += candidate_result.size_removed_in_bytes;
-
-        tcg.number_of_nodes -= candidate_result.nodes_removed;
-        tcg.number_of_sandboxes -= candidate_result.sandboxes_removed;
-        tcg.size_in_bytes -= candidate_result.size_removed_in_bytes;
-
-        // The trie node is gone, but the actual sandbox is only deleted once the
-        // deletion loop drains it with a zero reference count.
-        tcg.add_reclaimable_sandboxes(&candidate_result.sandbox_ids_removed);
-
         eviction_result.update(candidate_result);
     }
 
@@ -174,17 +206,7 @@ pub async fn enforce(cache: CacheSharedObject, config: &EvictionPolicyConfig) ->
 
     for (_task_id, tcg) in &entries {
         let mut tcg = tcg.lock().await;
-        let mut tcg_result = EvictionResult::default();
-
-        prune_expired_recursive(&mut tcg.root, &mut tcg_result);
-
-        tcg.number_of_nodes -= tcg_result.nodes_removed;
-        tcg.number_of_sandboxes -= tcg_result.sandboxes_removed;
-        tcg.size_in_bytes -= tcg_result.size_removed_in_bytes;
-
-        // The trie nodes are gone, but the actual sandboxes are only deleted once
-        // the deletion loop drains them with a zero reference count.
-        tcg.add_reclaimable_sandboxes(&tcg_result.sandbox_ids_removed);
+        let (tcg_result, _) = prune_expired(&mut tcg);
 
         result.update(tcg_result);
     }

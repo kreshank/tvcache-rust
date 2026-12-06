@@ -16,7 +16,8 @@ Hits do not refresh age. Removal callbacks clear state, and reinsertion puts an
 entry at the back of the queue. For a subtree action, the root determines age;
 notify removal for all affected descendants. Untracked roots are skipped. This
 example prioritizes clarity over performance. The separate [replay runner](replay.md)
-exercises it against the original enforcer; production server dispatch is unchanged.
+exercises it against the original enforcer; the server runs it with
+`--eviction-policy=fifo` (see "Existing server behavior").
 Run `cargo test policy::fifo` for its tests.
 
 `src/policy/mod.rs` exports `CachePolicy` through the `tvcache` library. Implement
@@ -57,9 +58,37 @@ above the high watermark, ranks subtree roots by cumulative result-hit counts.
 The configured low watermark is currently unused. This is not conventional LFU:
 victims are subtrees, and their scores aggregate descendant hits.
 
-The new contract does not replace that production path yet. Integrating it there
-requires supplying legal candidates and callbacks at server lookup/insert/removal
-sites. Keep server snapshot lease and deletion semantics in the engine.
+That is still the default. Policy mode runs any `CachePolicy` in the server:
+
+```sh
+cargo run --release -- --eviction-policy=lru|lfu|fifo|linear|mlp [--policy-file=PATH] \
+    [--admission=second|learned:FILE] --high-watermark-mb=N
+```
+
+`src/live_policy.rs` follows replay's rules, using the same residency tracking and
+victim choice (`src/engine.rs`):
+
+- A `Find` that returns a value records a result hit. A miss is recorded when its
+  `Insert` arrives, right before the admission gate, so other rollouts' requests in
+  between don't hide the entry's own access count.
+- A new node is refused (`(false, false)`) if it is larger than the budget, its
+  parent is not cached, or the gate bypasses it. The client already stops an
+  unattached fork.
+- After an insert, the policy evicts whole subtrees until usage is at most
+  `--high-watermark-mb`; evicted sandboxes go to `DrainReclaimableSandboxes`.
+- An insert onto an existing node (sandbox attach, value update, a racing rollout)
+  records no access; the entry is resized and eviction runs again.
+- The 5 s background loop only expires TTLs and logs a `live policy` summary.
+- `Find` and `Insert` serialize on one engine lock. Choosing a victim rescans
+  every resident entry, so eviction-heavy runs are slow: driving Terminal-Bench
+  easy (21,189 requests) at 2 MiB took 125 s with plain LRU (0.79 ms per policy
+  call) and 3 s with either gate, which evicted nothing.
+
+Driving a whole trace through the server (one `Find`, and an `Insert` on a miss,
+per event) matches replay: on Terminal-Bench easy at 2 MiB, LRU with `second` gets
+the same 3,654 hits; with the learned gate 4,161 vs 4,166, and without a gate
+3,297 vs 3,237. The live server charges its own node sizes, not the trace's, which
+explains the small gaps.
 
 ## Ownership and lifecycle
 
