@@ -107,7 +107,8 @@ The learned filter in front of small-belady scores slightly higher on easy:
   the tuned H and threshold may be noisy; the easy 2% miss suggests so.
 - Whether the live server also refuses to cache a child whose parent is not
   cached. If it does not, gate results would differ there.
-- Training on one trace and testing on the other.
+- Training on one trace and testing on the other: now done on the full
+  traces, see `../admission-full/`.
 
 ## Reproduce
 
