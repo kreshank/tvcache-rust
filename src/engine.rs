@@ -55,6 +55,23 @@ pub fn unregister_resident(residents: &mut BTreeMap<EntryId, Resident>, id: &Ent
     }
 }
 
+/// Change a resident's size in place (a sandbox attached or dropped, a value replaced).
+pub fn resize_resident(residents: &mut BTreeMap<EntryId, Resident>, id: &EntryId, bytes: u64) {
+    let resident = residents
+        .get_mut(id)
+        .expect("resized entry must be resident");
+    let old = resident.meta.cache_entry_bytes;
+    resident.meta.cache_entry_bytes = bytes;
+    resident.subtree_bytes = resident.subtree_bytes - old + bytes;
+    for ancestor in resident.ancestors.clone() {
+        if ancestor != *id {
+            if let Some(root) = residents.get_mut(&ancestor) {
+                root.subtree_bytes = root.subtree_bytes - old + bytes;
+            }
+        }
+    }
+}
+
 /// Sees every policy eviction: the legal candidates and the chosen index, before
 /// the removal is applied. Used to dump training data for learned policies.
 pub trait EvictionObserver {

@@ -4,6 +4,7 @@ use tokio::net::TcpStream;
 use tracing::error;
 
 use crate::{
+    live_policy::LiveEngine,
     protocol_primitives,
     tvcache::tcg_entries_to_json,
     types::{
@@ -14,11 +15,13 @@ use crate::{
 
 pub struct RequestHandler {
     cache: CacheSharedObject,
+    /// Set when a CachePolicy decides admission and eviction (policy mode).
+    engine: Option<LiveEngine>,
 }
 
 impl RequestHandler {
-    pub fn new(cache: CacheSharedObject) -> Self {
-        return Self { cache: cache };
+    pub fn new(cache: CacheSharedObject, engine: Option<LiveEngine>) -> Self {
+        Self { cache, engine }
     }
 
     pub async fn handle_stream(&self, mut stream: TcpStream) {
@@ -170,6 +173,18 @@ impl RequestHandler {
                 ttl_present,
                 ttl,
             } => {
+                if let Some(engine) = &self.engine {
+                    let (value_inserted, sandbox_inserted) = engine
+                        .lock()
+                        .await
+                        .insert(&self.cache, task_id, path, value, sandbox_id, runtime, ttl, ttl_present)
+                        .await;
+                    return Response::InsertResult {
+                        value_inserted,
+                        sandbox_inserted,
+                    };
+                }
+
                 let tcg = {
                     let mut cache = self.cache.lock().await;
                     cache.get_tcg(task_id)
@@ -187,6 +202,11 @@ impl RequestHandler {
             }
 
             Request::Find { task_id, path } => {
+                // Policy mode takes the engine lock first (lock order) and records hits.
+                let mut engine = match &self.engine {
+                    Some(engine) => Some((engine.lock().await, task_id.clone(), path.clone())),
+                    None => None,
+                };
                 let tcg = {
                     let mut cache = self.cache.lock().await;
                     cache.get_tcg(task_id)
@@ -200,6 +220,10 @@ impl RequestHandler {
                     // the reference under the same per-TCG lock (no cross-TCG lock).
                     if let Some(id) = &sandbox_id {
                         tcg.increment_sandbox_reference(id);
+                    }
+
+                    if let (Some((engine, task_id, path)), Some(_)) = (engine.as_mut(), &value) {
+                        engine.hit(task_id, path);
                     }
 
                     Response::FindResult {
@@ -252,6 +276,17 @@ impl RequestHandler {
                 sandbox_eviction_records,
             } => {
                 let sandbox_ids_recorded = sandbox_eviction_records.len() as u32;
+                let mut engine = match &self.engine {
+                    Some(engine) => Some(engine.lock().await),
+                    None => None,
+                };
+                let resized: Vec<_> = match engine {
+                    Some(_) => sandbox_eviction_records
+                        .iter()
+                        .map(|record| (record.task_id.clone(), record.sandbox_path.clone()))
+                        .collect(),
+                    None => Vec::new(),
+                };
 
                 // Make a list of tuples, (sandbox eviction record, tcg). Using this list, the next loop will lock the tcg and mark the sandbox as evicted. I am using the idiomatic rust syntax to learn
                 // if we would use traditional style, we would use the code below.
@@ -276,6 +311,12 @@ impl RequestHandler {
                 for (tcg, record) in records_with_tcgs {
                     let mut tcg = tcg.lock().await;
                     tcg.mark_sandbox_evicted(&record.sandbox_path, &record.sandbox_id);
+                }
+
+                if let Some(engine) = engine.as_mut() {
+                    for (task_id, path) in &resized {
+                        engine.sync_size(&self.cache, task_id, path).await;
+                    }
                 }
 
                 Response::MarkSandboxesEvictedResult {

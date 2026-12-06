@@ -6,6 +6,7 @@ pub mod replay;
 // Share server components with controlled replay experiments.
 pub mod cache_policy_enforcer;
 pub mod eviction;
+pub mod live_policy;
 pub mod protocol_primitives;
 pub mod request_handler;
 pub mod tcg;

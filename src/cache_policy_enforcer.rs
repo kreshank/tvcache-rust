@@ -4,6 +4,7 @@ use tracing::info;
 
 use crate::{
     eviction::{ttl_and_watermark, EvictionPolicyConfig, EvictionPolicyName, EvictionResult},
+    live_policy::LiveEngine,
     types::{CacheSharedObject, TcgSharedObject},
 };
 
@@ -15,11 +16,29 @@ struct TcgSizeLogEntry {
     number_of_sandboxes: u32,
 }
 
-pub async fn run_eviction_loop(cache: CacheSharedObject, config: EvictionPolicyConfig) {
+/// With `engine`, the policy evicts on each insert; this loop only expires TTLs.
+pub async fn run_eviction_loop(
+    cache: CacheSharedObject,
+    config: EvictionPolicyConfig,
+    engine: Option<LiveEngine>,
+) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
 
     loop {
         interval.tick().await;
+
+        if let Some(engine) = &engine {
+            let mut engine = engine.lock().await;
+            let result = engine.expire(&cache).await;
+            engine.log_summary();
+            info!(
+                nodes_removed = result.nodes_removed,
+                sandboxes_removed = result.sandboxes_removed,
+                size_removed_in_bytes = result.size_removed_in_bytes,
+                "ttl expiry completed"
+            );
+            continue;
+        }
 
         let entries = {
             let cache = cache.lock().await;
