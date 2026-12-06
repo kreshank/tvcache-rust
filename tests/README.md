@@ -33,6 +33,16 @@ cd tests
 uv run test_eviction.py
 ```
 
+Run a `CachePolicy`, optionally behind an admission gate, in the server (policy mode;
+see `docs/policy-contract.md`):
+
+```sh
+cargo run --release -- --eviction-policy=lru --admission=second --high-watermark-mb=1
+```
+
+`cargo test --test server_policy` covers policy mode in-process. `load_test.py`
+expects every insert to succeed, so it fails against a gated server by design.
+
 Run the TTL eviction test against a fresh Rust server with the same eviction policy enabled:
 
 ```sh
