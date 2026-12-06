@@ -159,7 +159,7 @@ impl RequestHandler {
         }
     }
 
-    async fn execute_request(&self, request: Request) -> Response {
+    pub async fn execute_request(&self, request: Request) -> Response {
         match request {
             Request::Insert {
                 task_id,

@@ -1,22 +1,16 @@
-mod cache_policy_enforcer;
-mod eviction;
-mod protocol_primitives;
-mod request_handler;
-mod tcg;
-mod tvcache;
-mod types;
-mod utils;
-
 use std::sync::Arc;
 use std::{env, io};
 
-use eviction::{EvictionPolicyConfig, EvictionPolicyName};
-use request_handler::RequestHandler;
 use tokio::{net::TcpListener, sync::Mutex};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use tvcache::TVCache;
-use types::CacheSharedObject;
+use tvcache::{
+    cache_policy_enforcer,
+    eviction::{EvictionPolicyConfig, EvictionPolicyName},
+    request_handler::RequestHandler,
+    tvcache::TVCache,
+    types::CacheSharedObject,
+};
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
