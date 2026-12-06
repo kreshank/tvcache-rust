@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .admission import budgets_kib, labels, load_rows
+from .admission import budgets_kib, labels, load_rows, nearest_tuned
 
 
 def write(path, rows):
@@ -45,6 +45,17 @@ class AdmissionDataTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "summary.json").write_text(json.dumps({"unique_cache_entry_bytes": 10 * 2**20}))
             self.assertEqual(budgets_kib(tmp, [0.02, 0.25]), {0.02: 205, 0.25: 2560})
+
+    def test_full_trace_budget_uses_nearest_tuned_fraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for f in ("0.02", "0.1", "0.25"):
+                (Path(tmp) / f"f{f}.json").write_text("{}")
+            pick = lambda fraction: nearest_tuned(Path(tmp), fraction).name
+            self.assertEqual(pick(0.123), "f0.1.json")
+            self.assertEqual(pick(0.49), "f0.25.json")
+            self.assertEqual(pick(0.03), "f0.02.json")
+            with self.assertRaises(SystemExit):
+                nearest_tuned(Path(tmp) / "missing", 0.1)
 
 
 if __name__ == "__main__":

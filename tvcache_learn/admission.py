@@ -4,6 +4,7 @@ python -m tvcache_learn.admission collect SPLIT.json runs/adm/dumps
 python -m tvcache_learn.admission train runs/adm/dumps --horizon 1000 --out runs/adm/models/h1000.json
 python -m tvcache_learn.admission tune SPLIT.json runs/adm/models --out runs/adm/tuned
 python -m tvcache_learn.admission evaluate SPLIT.json --tuned runs/adm/tuned --out results/admission-sql/summary.csv
+python -m tvcache_learn.admission full TRACE --budgets-mib 4 8 16 --learned other=runs/other/tuned --out FULL.csv
 
 Budgets are fractions of each trace's unique entry bytes, passed to replay in
 KiB, so small sub-traces still get tight budgets. Rows come from
@@ -193,8 +194,65 @@ def tune(args):
                   f"{f_saved / 1000:8.1f} s", flush=True)
 
 
-def evaluate(args):
+def result_row(report, ceiling, **labels):
+    return {**labels, "hit_rate": report["hit_rate"],
+            "saved_fraction": report["gross_tool_ms_saved"] / ceiling if ceiling else None,
+            "bypassed_by_policy": report["bypassed_by_policy"],
+            "evicted_entries": report["evicted_entries"],
+            "policy_us_per_request": report["policy_ns"] / report["requests"] / 1000}
+
+
+def write_rows(path, rows):
     import csv
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def nearest_tuned(tuned_dir, fraction):
+    """Tuned file (f<fraction>.json) whose budget fraction is closest to `fraction`."""
+    files = {float(p.stem[1:]): p for p in Path(tuned_dir).glob("f*.json")}
+    if not files:
+        raise SystemExit(f"no f*.json tuned files in {tuned_dir}")
+    return files[min(files, key=lambda f: abs(f - fraction))]
+
+
+def full(args):
+    """Gates on a whole trace at MiB budgets. Learned gates come from another
+    trace's tuned files, so no test task was seen in training or tuning."""
+    from .common import REPO, trace_stats
+    stats = trace_stats(str(args.trace))
+    total, ceiling = stats["unique_cache_entry_bytes"], stats["repeat_tool_time_ms"]
+    learned = dict(spec.split("=", 1) for spec in args.learned)
+    jobs = []
+    for mib in args.budgets_mib:
+        fraction = mib * 2**20 / total
+        gates = {"always": [], "second": ["--admission=second"]}
+        for name, tuned in learned.items():
+            gates[f"learned:{name}"] = [f"--admission=learned:{nearest_tuned(Path(tuned), fraction).resolve()}"]
+        for evict, (mode, file) in EVICTION.items():
+            for gate, extra in gates.items():
+                jobs.append((mib, fraction, evict, mode, file, gate, extra))
+
+    def run(job):
+        mib, fraction, evict, mode, file, gate, extra = job
+        model = None if file is None else REPO / file
+        report, _ = run_replay(args.trace, mode, mib, model=model, extra=extra)
+        return result_row(report, ceiling, trace=args.trace.parent.name or args.trace.name,
+                          budget_mib=mib, fraction=round(fraction, 4), eviction=evict, admission=gate)
+
+    with ThreadPoolExecutor(args.workers) as pool:
+        rows = list(pool.map(run, jobs))
+    write_rows(args.out, rows)
+    for row in rows:
+        print(f"{row['budget_mib']:>3} MiB {row['eviction']:<15} {row['admission']:<14} "
+              f"saved {row['saved_fraction']:.3f}  hit {row['hit_rate']:.3f}", flush=True)
+    print(f"wrote {args.out}")
+
+
+def evaluate(args):
     import tempfile
     from .common import REPO
     splits, _ = load_split(args.split)
@@ -217,20 +275,12 @@ def evaluate(args):
                      "learned": [f"--admission=learned:{(args.tuned / f'f{f}.json').resolve()}"]}[gate]
             report, _ = run_replay(trace, mode, f"{kib}KiB", model=file, extra=extra)
             ceiling = json.loads((Path(trace) / "summary.json").read_text())["repeat_tool_time_ms"]
-            return {"trace": Path(trace).name, "fraction": f, "budget_kib": kib, "eviction": name,
-                    "admission": gate, "hit_rate": report["hit_rate"],
-                    "saved_fraction": report["gross_tool_ms_saved"] / ceiling if ceiling else None,
-                    "bypassed_by_policy": report["bypassed_by_policy"],
-                    "evicted_entries": report["evicted_entries"],
-                    "policy_us_per_request": report["policy_ns"] / report["requests"] / 1000}
+            return result_row(report, ceiling, trace=Path(trace).name, fraction=f, budget_kib=kib,
+                              eviction=name, admission=gate)
 
         with ThreadPoolExecutor(args.workers) as pool:
             rows = list(pool.map(run, jobs))
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    write_rows(args.out, rows)
     for row in rows:
         print(f"f={row['fraction']:<5} {row['eviction']:<23} {row['admission']:<8} "
               f"hit {row['hit_rate']:.3f}  saved {row['saved_fraction']:.3f}  "
@@ -262,8 +312,15 @@ def main(argv=None):
     e.add_argument("--tuned", type=Path, required=True)
     e.add_argument("--out", type=Path, required=True)
     e.add_argument("--workers", type=int, default=os.cpu_count())
+    w = sub.add_parser("full")
+    w.add_argument("trace", type=Path)
+    w.add_argument("--budgets-mib", type=int, nargs="+", required=True)
+    w.add_argument("--learned", nargs="*", default=[], metavar="NAME=TUNED_DIR")
+    w.add_argument("--out", type=Path, required=True)
+    w.add_argument("--workers", type=int, default=os.cpu_count())
     args = parser.parse_args(argv)
-    {"collect": collect, "train": train, "tune": tune, "evaluate": evaluate}[args.command](args)
+    {"collect": collect, "train": train, "tune": tune, "evaluate": evaluate,
+     "full": full}[args.command](args)
 
 
 if __name__ == "__main__":
