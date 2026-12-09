@@ -41,3 +41,14 @@ class SplitTraceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_folds_cover_every_task_once():
+    from tvcache_learn.split_trace import fold_tasks
+    tasks = {f"t{i}" for i in range(10)}
+    folds = fold_tasks(tasks, 3, seed=0)
+    assert set().union(*folds) == tasks
+    assert sum(len(f) for f in folds) == len(tasks)
+    assert sorted(len(f) for f in folds) == [3, 3, 4]
+    assert fold_tasks(tasks, 3, seed=0) == folds
+

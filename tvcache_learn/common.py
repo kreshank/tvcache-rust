@@ -97,8 +97,11 @@ def workload_name(trace_dir):
     return trace_name(directory, read_manifest(directory))
 
 
-def score(trace_dir, mib, log):
-    """Net metrics from tvcache_eval for a replay decision log."""
+def score(trace_dir, mib, log, snapshots=False, timing="blocking", hit_execution="lazy", prefork=False):
+    """Net metrics from tvcache_eval for a replay decision log. With snapshots,
+    results and stored snapshots share the budget (replay `--snapshot-rule`)."""
     from tvcache_eval.evaluator import evaluate
     return evaluate(load_trace(str(trace_dir)), memory_budget_bytes=mib * MIB,
-                    decisions=log)["metrics"]
+                    total_cache_budget_bytes=mib * MIB if snapshots else None,
+                    decisions=log, snapshot_timing=timing, hit_execution=hit_execution,
+                    prefork=prefork)["metrics"]

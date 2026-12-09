@@ -15,7 +15,16 @@ from tvcache_eval.trace import load_trace, read_jsonl
 
 MIB = 2**20
 GIB = 2**30
-POLICIES = ("original", "fifo", "linear", "lru", "lfu", "lfu-persistent", "mlp")
+POLICIES = ("original", "fifo", "linear", "lru", "lfu", "lfu-persistent", "mlp", "gdsf",
+            "linear-fit", "mlp-es", "mlp-es1")
+# Policies that choose their own snapshots (Rust `--snapshot-rule=policy`).
+OWN_SNAPSHOTS = {"gdsf"}
+# Policies fitted per trace: name -> (replay mode, key in --policy-files). Without a
+# file they are skipped; gdsf without a file runs with its default parameters.
+FITTED = {"linear-fit": ("linear", "linear"), "mlp-es": ("mlp", "mlp"), "mlp-es1": ("mlp", "mlp1"),
+          "gdsf": ("gdsf", "gdsf")}
+SNAPSHOT_RULES = ("all", "paper")
+MAX_SNAPSHOT_CHARGE = 2**32 - 1  # src/policy/snapshot.rs
 BACKENDS = ("cpu-reference", "cpu-compact", "gpu-upload", "gpu-resident")
 
 
@@ -35,8 +44,24 @@ def write_csv(path, rows):
         path.write_text("")
 
 
+def snapshot_sizes(trace, cap):
+    """External bytes of every snapshot that could fit the combined budget."""
+    sizes = {}
+    for node_id, node in trace.nodes.items():
+        snapshot = node["snapshot_candidate"]
+        if snapshot is not None:
+            combined = node["cache_entry_bytes"] + snapshot["external_bytes"]
+            if combined <= min(cap, MAX_SNAPSHOT_CHARGE):
+                sizes[node_id] = snapshot["external_bytes"]
+    return sizes
+
+
 def charge_catalog(trace, directory, cap, snapshots):
-    """Encode the combined cap in the Rust runner's single entry-size field."""
+    """Encode the combined cap in the Rust runner's single entry-size field.
+
+    Used for result-only runs and for the MLP hardware profile (the compact
+    and GPU backends are result-only engines). Policy outcomes with snapshots
+    use the Rust snapshot rule instead; with rule `all` the two agree."""
     eligible = {}
     with (directory / "nodes.jsonl").open("w") as output:
         for node_id, node in trace.nodes.items():
@@ -54,13 +79,33 @@ def charge_catalog(trace, directory, cap, snapshots):
     return eligible
 
 
-def run_rust(args, trace_dir, budget, mode, decisions, *, backend=None, gpu_bytes=None):
-    native_mode = "linear" if mode == "lfu-persistent" else mode
+def snapshot_rule(args, mode):
+    if not args.snapshots:
+        return None
+    return "policy" if mode in OWN_SNAPSHOTS else args.snapshot_rule
+
+
+def fitted_file(args, workload, mode):
+    """Per-trace fitted file for a FITTED policy, or None."""
+    files = (getattr(args, "policy_files", None) or {}).get(workload, {})
+    path = files.get(FITTED[mode][1]) if mode in FITTED else None
+    return path if path and Path(path).is_file() else None
+
+
+def run_rust(args, trace_dir, budget, mode, decisions, *, backend=None, gpu_bytes=None, rule=None, workload=None):
+    native_mode = "linear" if mode == "lfu-persistent" else FITTED.get(mode, (mode,))[0]
     cmd = [str(args.replay), str(trace_dir), native_mode, str(budget)]
+    if rule is not None:
+        cmd.append(f"--snapshot-rule={rule}")
     if mode == "mlp":
         cmd.append(str(args.model))
     if mode == "lfu-persistent":
         cmd.append(str(args.persistent_weights))
+    fitted = fitted_file(args, workload, mode)
+    if fitted:
+        cmd.append(str(fitted))
+    if native_mode == "mlp" and mode != "mlp" and backend is None:
+        cmd.append("--backend=cpu-compact")  # identical decisions, faster
     cmd.append(f"--decisions={decisions}")
     if backend is not None:
         cmd.extend((f"--backend={backend}", "--profile"))
@@ -90,8 +135,8 @@ def sha256_stream(stream):
     return result.hexdigest()
 
 
-def score(trace, cap, eligible, decision_file, saved):
-    key = (digest(decision_file), cap if eligible else None)
+def score(trace, cap, eligible, decision_file, saved, timing="blocking", hit_execution="lazy", prefork=False):
+    key = (digest(decision_file), cap if eligible else None, timing, hit_execution, prefork)
     if key in saved:
         return saved[key]
     active = {}
@@ -103,8 +148,10 @@ def score(trace, cap, eligible, decision_file, saved):
     last_bytes = (0, 0)
 
     def decisions():
+        # Rust records which admissions keep their snapshot.
         for row in read_jsonl(decision_file):
-            row["store_snapshot"] = row["admit"] and row["node_id"] in eligible
+            if row["store_snapshot"] and row["node_id"] not in eligible:
+                raise ValueError(f"{trace.name}: snapshot {row['node_id']} cannot fit the budget")
             yield row
 
     def on_decision(row):
@@ -133,7 +180,8 @@ def score(trace, cap, eligible, decision_file, saved):
             restore_ms.append(row["snapshot_restore_ms"])
 
     report = evaluate(trace, memory_budget_bytes=cap, total_cache_budget_bytes=cap,
-                      decisions=decisions(), decision_sink=on_decision, event_sink=on_event)
+                      decisions=decisions(), decision_sink=on_decision, event_sink=on_event,
+                      snapshot_timing=timing, hit_execution=hit_execution, prefork=prefork)
     metrics = report["metrics"]
     if (max(values[2] for values in minutes.values()) != metrics["peak_combined_cache_bytes"]
             or sum(active.values()) != metrics["final_external_snapshot_bytes"]):
@@ -154,6 +202,8 @@ def summarize(trace, policy, budget, native, scored, snapshots):
             or native["final_bytes"] != m["final_memory_bytes"] + m["final_external_snapshot_bytes"]):
         raise ValueError(f"{trace.name} {budget} MiB {policy}: Rust and independent accounting disagree")
     identity = dict(workload=trace.name, policy=policy, cache_budget_mib=budget, snapshots=snapshots)
+    if native.get("snapshots_stored") is not None and native["snapshots_stored"] != m["snapshot_creations"]:
+        raise ValueError(f"{trace.name} {budget} MiB {policy}: snapshot counts disagree")
     row = dict(**identity, calls=m["requests"], rollouts=m["rollouts"],
                hit_rate_pct=100*m["hit_rate"], admission_rejections=m["admission_rejections"],
                evicted_entries=m["evictions"], evictions_per_1000=1000*m["evictions"]/m["requests"],
@@ -163,6 +213,9 @@ def summarize(trace, policy, budget, native, scored, snapshots):
                net_ms_saved=m["net_time_saved_ms"], modeled_speedup=m["speedup"],
                command_ms=m["executed_tool_time_ms"]-m["replay_time_ms"], prefix_ms=m["replay_time_ms"],
                create_ms=m["snapshot_create_ms"], restore_ms=m["snapshot_restore_ms"],
+               catchup_wait_ms=m.get("catchup_wait_ms", 0.0), background_tool_ms=m.get("background_tool_ms", 0.0),
+               create_work_ms=m.get("snapshot_create_work_ms", 0.0), fork_work_ms=m.get("fork_work_ms", 0.0),
+               background_dropped_ms=m.get("background_dropped_ms", 0.0),
                snapshot_create_p95_ms=create_p95, snapshot_restore_p95_ms=restore_p95,
                peak_combined_gib=m["peak_combined_cache_bytes"]/GIB, peak_result_gib=m["peak_memory_bytes"]/GIB,
                peak_snapshot_gib=m["peak_external_snapshot_bytes"]/GIB,
@@ -247,6 +300,9 @@ def profile_rows(args, trace, directory, budget, model_report, model_decisions):
 
 
 def benchmark(args, workloads):
+    timing = getattr(args, "snapshot_timing", "blocking")
+    hit_execution = getattr(args, "hit_execution", "lazy")
+    prefork = getattr(args, "prefork", False)
     data = dict(summary=[], epochs=[], timeline=[], hardware=[], crossover=[], coverage=[])
     for workload, budgets in workloads.items():
         source = args.rollouts / workload / "replay"
@@ -261,29 +317,41 @@ def benchmark(args, workloads):
         data["coverage"].append(dict(workload=trace.name, events=len(trace.events), full_events=full_count,
                                      epochs=sorted({e["phase"] for e in trace.events}),
                                      rollouts=len({e["rollout_id"] for e in trace.events}),
-                                     snapshots=args.snapshots, budgets_mib=budgets))
+                                     snapshots=args.snapshots, budgets_mib=budgets,
+                                     snapshot_rule=args.snapshot_rule if args.snapshots else None,
+                                     snapshot_timing=timing, hit_execution=hit_execution, prefork=prefork))
         saved = {}
         for budget in budgets:
             with tempfile.TemporaryDirectory(prefix="tvcache-refresh-") as tmp:
-                directory = Path(tmp)
-                for name in ("manifest.json", "events.jsonl"):
-                    (directory/name).symlink_to((source/name).resolve())
+                directory, folded = Path(tmp)/"trace", Path(tmp)/"folded"
+                for path in (directory, folded):
+                    path.mkdir()
+                    for name in ("manifest.json", "events.jsonl"):
+                        (path/name).symlink_to((source/name).resolve())
                 cap = budget*MIB
-                eligible = charge_catalog(trace, directory, cap, args.snapshots)
+                # Results-only runs fold snapshot handles out of the entry sizes.
+                if args.snapshots:
+                    (directory/"nodes.jsonl").symlink_to((source/"nodes.jsonl").resolve())
+                    eligible = snapshot_sizes(trace, cap)
+                else:
+                    eligible = charge_catalog(trace, directory, cap, False)
                 selected = list(args.policies)
                 standard = POLICIES[:5]
                 modes = ["all", *[mode for mode in selected if mode not in standard]] if all(
                     mode in selected for mode in standard) else selected
+                # Fitted policies run only where a per-trace file exists (gdsf has defaults).
+                modes = [m for m in modes if m not in FITTED or m == "gdsf" or fitted_file(args, workload, m)]
                 model_report = model_decisions = None
                 for mode in modes:
                     dest = directory/mode
-                    profiling = mode == "mlp" and args.hardware != "off"
+                    profiling = mode == "mlp" and args.hardware != "off" and not args.snapshots
                     for native in run_rust(args, directory, budget, mode, dest,
-                                           backend="cpu-reference" if profiling else None):
+                                           backend="cpu-reference" if profiling else None,
+                                           rule=snapshot_rule(args, mode), workload=workload):
                         policy = ({"original-ttl-and-watermark": "original"}.get(native["policy"], native["policy"])
                                   if mode == "all" else mode)
                         file = decision_path(dest, native)
-                        scored = score(trace, cap, eligible, file, saved)
+                        scored = score(trace, cap, eligible, file, saved, timing, hit_execution, prefork)
                         row, epochs, occupancy = summarize(trace, policy, budget, native, scored, args.snapshots)
                         data["summary"].append(row)
                         data["epochs"].extend(epochs)
@@ -291,7 +359,12 @@ def benchmark(args, workloads):
                         if profiling:
                             model_report, model_decisions = native, file
                 if args.hardware != "off":
-                    profile, bins = profile_rows(args, trace, directory, budget, model_report, model_decisions)
+                    # The compact and GPU backends are result-only engines: profile
+                    # them on the folded catalog, which keeps every snapshot (rule all).
+                    if args.snapshots:
+                        charge_catalog(trace, folded, cap, True)
+                    profile, bins = profile_rows(args, trace, folded if args.snapshots else directory,
+                                                 budget, model_report, model_decisions)
                     data["hardware"].extend(profile)
                     data["crossover"].extend(bins)
             print(f"{workload} · {budget} MiB · {len(trace.events):,} accesses checked", flush=True)

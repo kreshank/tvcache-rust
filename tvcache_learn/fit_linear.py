@@ -11,6 +11,11 @@ positive rescaling does not change the ranking.
 
 Objectives: net (tvcache_eval tool time saved, including prefix replay on
 misses), gross (replay's hit-time sum), or hit (hit rate).
+
+Each vector is replayed as the equivalent one-layer MLP on the compact engine
+(identical decisions to `replay linear`, several times faster). With
+--snapshots, results and snapshots share the budget, snapshots follow the
+paper's rule, and creation runs in the background (as in the policy reports).
 """
 
 import argparse
@@ -33,29 +38,50 @@ def normalize(w):
     return w / total if total > 0 else w
 
 
+def as_mlp(weights):
+    """The linear score as a tvcache-mlp-v1 model (one identity layer, no normalization)."""
+    return dict(format="tvcache-mlp-v1", name="linear", features="basic",
+                feature_names=list(LINEAR_WEIGHT_NAMES), input_mean=[0.0] * 9, input_std=[1.0] * 9,
+                layers=[dict(weight=[list(map(float, weights))], bias=[0.0], activation="none")],
+                output="score", protect_incoming=False, max_candidates=None, metadata={})
+
+
+# Cost model for the net objective (set from the command line).
+COST_MODEL = dict(hit_execution="lazy", prefork=False, rule="paper")
+
+
 def run_one(job):
-    trace, mib, weights, objective = job
+    trace, mib, weights, objective, snapshots, cost = job
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(dict(zip(LINEAR_WEIGHT_NAMES, weights)), f)
+        json.dump(as_mlp(weights), f)
     try:
-        report, log = run_replay(trace, "linear", mib, model=f.name, decisions=objective == "net")
+        extra = ["--backend=cpu-compact"] + ([f"--snapshot-rule={cost['rule']}"] if snapshots else [])
+        report, log = run_replay(trace, "mlp", mib, model=f.name, extra=extra, decisions=objective == "net")
     finally:
         os.unlink(f.name)
     if objective == "hit":
         return report["hit_rate"]
     ceiling = trace_stats(trace)["repeat_tool_time_ms"]
-    saved = score(trace, mib, log)["tool_time_saved_ms"] if objective == "net" else report["gross_tool_ms_saved"]
+    if objective == "net":
+        m = score(trace, mib, log, snapshots=snapshots, timing="async" if snapshots else "blocking",
+                  hit_execution=cost["hit_execution"], prefork=cost["prefork"])
+        # with snapshots, net of creation, restore and prefix replay
+        saved = m["net_time_saved_ms"] if snapshots else m["tool_time_saved_ms"]
+    else:
+        saved = report["gross_tool_ms_saved"]
     return saved / ceiling if ceiling else 0.0
 
 
 class Objective:
-    def __init__(self, runs, objective, pool):
+    def __init__(self, runs, objective, pool, snapshots=False):
         self.runs, self.objective, self.pool, self.cache = runs, objective, pool, {}
+        self.snapshots = snapshots
 
     def __call__(self, vectors):
         """Mean objective for each vector; evaluates all runs of all vectors in parallel."""
         fresh = [v for v in {tuple(np.round(v, 12)) for v in vectors} if v not in self.cache]
-        jobs = [(str(t), m, list(v), self.objective) for v in fresh for t, m in self.runs]
+        jobs = [(str(t), m, list(v), self.objective, self.snapshots, dict(COST_MODEL))
+                for v in fresh for t, m in self.runs]
         values = list(self.pool.map(run_one, jobs))
         for i, v in enumerate(fresh):
             per_run = values[i * len(self.runs):(i + 1) * len(self.runs)]
@@ -77,7 +103,13 @@ def main(argv=None):
     parser.add_argument("--top", type=int, default=5, help="train-best vectors re-scored on val")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--workers", type=int, default=os.cpu_count())
+    parser.add_argument("--snapshots", action="store_true",
+                        help="combined result+snapshot budget, paper snapshot rule, background creation")
+    parser.add_argument("--hit-execution", choices=["lazy", "background"], default="lazy")
+    parser.add_argument("--prefork", action="store_true")
+    parser.add_argument("--snapshot-rule", choices=["paper", "all"], default="paper")
     args = parser.parse_args(argv)
+    COST_MODEL.update(hit_execution=args.hit_execution, prefork=args.prefork, rule=args.snapshot_rule)
     splits, budgets = load_split(args.split)
     if args.fractions or args.budgets_mib:
         budgets = budget_rule(args.fractions, args.budgets_mib)
@@ -88,7 +120,7 @@ def main(argv=None):
     ensure_replay()
     rng = np.random.default_rng(args.seed)
     with ProcessPoolExecutor(args.workers) as pool:
-        train = Objective(runs["train"], args.objective, pool)
+        train = Objective(runs["train"], args.objective, pool, args.snapshots)
         start = [normalize(np.ones(9))] + [normalize(rng.normal(size=9)) for _ in range(args.samples)]
         values = train(start)
         print(f"random search: {len(start)} vectors x {len(runs['train'])} runs; "
@@ -106,7 +138,7 @@ def main(argv=None):
                         w, current, improved = moves[int(np.argmax(scores))], max(scores), True
             print(f"refined seed {n}: train {current:.4f}", flush=True)
         ranked = sorted(train.cache.items(), key=lambda kv: kv[1], reverse=True)[:args.top]
-        val = Objective(runs["val"], args.objective, pool)
+        val = Objective(runs["val"], args.objective, pool, args.snapshots)
         val_scores = val([np.array(v) for v, _ in ranked])
     best = int(np.argmax(val_scores))
     weights = dict(zip(LINEAR_WEIGHT_NAMES, ranked[best][0]))

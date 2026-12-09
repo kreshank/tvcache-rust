@@ -55,6 +55,17 @@ pub enum Request {
     GetForkCost {
         task_id: String,
     },
+    /// Insert with measurements for the live policy (request 11).
+    InsertMeasured {
+        task_id: String,
+        path: Vec<String>,
+        value: Option<String>,
+        sandbox_id: Option<String>,
+        runtime: u32,
+        meta: crate::live_policy::InsertMeta,
+    },
+    /// Live policy statistics as JSON (request 12).
+    PolicyStats,
 }
 
 pub enum Response {

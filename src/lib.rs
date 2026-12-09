@@ -4,6 +4,7 @@ pub mod policy;
 pub mod replay;
 // Share server components with controlled replay experiments.
 pub mod eviction;
+pub mod live_policy;
 pub mod tcg;
 pub mod tvcache;
 pub mod types;

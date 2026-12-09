@@ -3,9 +3,11 @@ pub mod admission;
 pub mod classic;
 pub mod features;
 pub mod fifo;
+pub mod gdsf;
 pub(crate) mod history;
 pub mod linear;
 pub mod mlp;
+pub mod snapshot;
 pub mod synthetic;
 
 use serde::{Deserialize, Serialize};
@@ -147,6 +149,19 @@ pub trait CachePolicy: Send {
         charge: MemoryCharge,
         context: &CacheContext,
     ) -> AdmissionDecision;
+
+    /// Snapshot mode with `SnapshotRule::Policy` only: called for a miss that has
+    /// a snapshot candidate, before `admission`. True keeps the snapshot with the
+    /// result (charged together). Must not read `entry.snapshot`'s measured
+    /// create/restore cost (unknown before the snapshot is taken); its size is
+    /// allowed. Default: keep every snapshot.
+    fn store_snapshot(&mut self, _entry: &EntryMeta, _context: &CacheContext) -> bool {
+        true
+    }
+
+    /// Live servers only: the snapshot this policy asked for (`store_snapshot`) was
+    /// taken after the entry was admitted and is now attached, with measured cost.
+    fn on_snapshot_attached(&mut self, _entry: &EntryMeta, _context: &CacheContext) {}
 
     /// Return an index in this slice, or None to decline further eviction.
     /// Engine validates the index and rebuilds candidates after each removal.

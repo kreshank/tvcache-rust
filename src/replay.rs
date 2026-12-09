@@ -6,7 +6,7 @@ mod cuda;
 use compact::CompactCandidates;
 use crate::{
     eviction::{ttl_and_watermark, EvictionPolicyConfig, EvictionPolicyName},
-    policy::{synthetic::*, *},
+    policy::{snapshot::SnapshotRule, synthetic::*, *},
     tvcache::TVCache,
 };
 use serde::Serialize;
@@ -43,6 +43,9 @@ pub struct ReplayReport {
     pub gross_tool_ms_saved: f64,
     pub gross_tool_cost_usd_saved: Option<f64>,
     pub evicted_entries: u64,
+    /// `off` is result-only; otherwise snapshots share the budget with results.
+    pub snapshot_rule: &'static str,
+    pub snapshots_stored: u64,
     pub bypassed_oversized: u64,
     pub bypassed_missing_parent: u64,
     pub bypassed_by_policy: u64,
@@ -175,12 +178,19 @@ pub fn check_decisions(
                 .remove(victim.as_str())
                 .ok_or_else(|| format!("event {at}: victim {victim} not resident"))?;
         }
+        if d.store_snapshot && !d.admit {
+            return Err(format!("event {at}: snapshot without admission"));
+        }
         if d.admit {
-            let bytes = catalog
-                .resolve(event)
-                .map_err(|e| e.to_string())?
-                .0
-                .cache_entry_bytes;
+            let entry = catalog.resolve(event).map_err(|e| e.to_string())?.0;
+            if d.store_snapshot && entry.snapshot.is_none() {
+                return Err(format!("event {at}: snapshot for a node without a candidate"));
+            }
+            let bytes = if report.snapshot_rule == SnapshotRule::Off.name() {
+                entry.cache_entry_bytes
+            } else {
+                snapshot::charge(&entry, d.store_snapshot)
+            };
             resident.insert(&d.node_id, bytes);
             used += bytes;
         }
@@ -423,7 +433,26 @@ pub async fn replay_bytes(
 ) -> io::Result<ReplayReport> {
     replay_impl(
         catalog, events, capacity, policy, observer, ReplayBackend::CpuReference,
-        (None, false, 0),
+        (None, false, 0), SnapshotRule::Off,
+    ).await
+}
+
+/// Replay with snapshots charged against the same budget as results. `rule`
+/// decides which admitted stateful entries keep their snapshot; the original
+/// enforcer (`policy` None) cannot use `SnapshotRule::Policy`.
+pub async fn replay_snapshots(
+    catalog: &TraceCatalog,
+    events: &[AccessRecord],
+    capacity: u64,
+    policy: Option<Box<dyn CachePolicy>>,
+    rule: SnapshotRule,
+) -> io::Result<ReplayReport> {
+    if policy.is_none() && rule == SnapshotRule::Policy {
+        return Err(invalid("the original enforcer has no snapshot policy"));
+    }
+    replay_impl(
+        catalog, events, capacity, policy, None, ReplayBackend::CpuReference,
+        (None, false, 0), rule,
     ).await
 }
 
@@ -461,6 +490,26 @@ pub async fn replay_mlp_bytes(
     profile: bool,
     gpu_budget_bytes: Option<u64>,
 ) -> io::Result<ReplayReport> {
+    replay_mlp_rule(catalog, events, capacity, policy, backend, profile, gpu_budget_bytes, SnapshotRule::Off)
+        .await
+}
+
+/// `replay_mlp_bytes` with snapshots charged per `rule` (`Policy` is not allowed: the
+/// MLP only ranks victims).
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_mlp_rule(
+    catalog: &TraceCatalog,
+    events: &[AccessRecord],
+    capacity: u64,
+    policy: mlp::MlpPolicy,
+    backend: ReplayBackend,
+    profile: bool,
+    gpu_budget_bytes: Option<u64>,
+    rule: SnapshotRule,
+) -> io::Result<ReplayReport> {
+    if rule == SnapshotRule::Policy {
+        return Err(invalid("the MLP does not choose snapshots; use all or paper"));
+    }
     if gpu_budget_bytes.is_some() && !backend.is_gpu() {
         return Err(invalid("a GPU budget requires a GPU replay backend"));
     }
@@ -470,7 +519,7 @@ pub async fn replay_mlp_bytes(
         .transpose()?;
     replay_impl(
         catalog, events, capacity, Some(Box::new(policy)), None, backend,
-        (compact, profile || backend.is_gpu(), elapsed(started)),
+        (compact, profile || backend.is_gpu(), elapsed(started)), rule,
     ).await
 }
 
@@ -482,7 +531,9 @@ async fn replay_impl(
     mut observer: Option<&mut dyn EvictionObserver>,
     backend: ReplayBackend,
     (mut compact, profile, backend_setup_ns): (Option<CompactCandidates>, bool, u64),
+    rule: SnapshotRule,
 ) -> io::Result<ReplayReport> {
+    let mut estimator = snapshot::SnapshotEstimator::default();
     let setup_started = Instant::now();
     if policy.is_none() && !capacity.is_multiple_of(MIB) {
         return Err(invalid("the original enforcer needs a whole-MiB budget"));
@@ -504,8 +555,13 @@ async fn replay_impl(
             .as_ref()
             .map_or("original-ttl-and-watermark", |p| p.name())
             .into(),
-        mode:
-            "result-only; no TTL/snapshots; trace entry sizes; post-insert enforcement each event",
+        mode: if rule == SnapshotRule::Off {
+            "result-only; no TTL/snapshots; trace entry sizes; post-insert enforcement each event"
+        } else {
+            "combined result+snapshot budget; no TTL; trace entry sizes; post-insert enforcement each event"
+        },
+        snapshot_rule: rule.name(),
+        snapshots_stored: 0,
         capacity_bytes: capacity,
         requests: 0,
         hits: 0,
@@ -609,6 +665,44 @@ async fn replay_impl(
             continue;
         }
         report.misses += 1;
+        let context = |bytes| CacheContext {
+            access,
+            used: MemoryCharge {
+                resident_bytes: bytes,
+                external_snapshot_bytes: 0,
+            },
+            capacity: MemoryCharge {
+                resident_bytes: capacity,
+                external_snapshot_bytes: u64::MAX,
+            },
+        };
+        // In snapshot mode the entry is charged with or without its snapshot.
+        let mut store = false;
+        let entry = if rule == SnapshotRule::Off {
+            entry
+        } else {
+            let combined = snapshot::charge(&entry, true);
+            if entry.snapshot.is_some()
+                && combined <= capacity
+                && combined <= snapshot::MAX_SNAPSHOT_CHARGE
+            {
+                store = match rule {
+                    SnapshotRule::All => true,
+                    SnapshotRule::Paper => estimator.paper(&entry),
+                    SnapshotRule::Policy => {
+                        let p = policy.as_mut().expect("checked by replay_snapshots");
+                        timed(&mut report, || p.store_snapshot(&entry, &context(used)))
+                    }
+                    SnapshotRule::Off => unreachable!(),
+                };
+            }
+            let mut charged = entry;
+            charged.cache_entry_bytes = snapshot::charge(&charged, store);
+            if !store {
+                charged.snapshot = None;
+            }
+            charged
+        };
         if entry.cache_entry_bytes > capacity {
             report.bypassed_oversized += 1;
             continue;
@@ -631,17 +725,6 @@ async fn replay_impl(
                 continue;
             }
         }
-        let context = |bytes| CacheContext {
-            access,
-            used: MemoryCharge {
-                resident_bytes: bytes,
-                external_snapshot_bytes: 0,
-            },
-            capacity: MemoryCharge {
-                resident_bytes: capacity,
-                external_snapshot_bytes: u64::MAX,
-            },
-        };
         if let Some(p) = policy.as_mut() {
             let charge = MemoryCharge {
                 resident_bytes: entry.cache_entry_bytes,
@@ -685,6 +768,11 @@ async fn replay_impl(
             timed(&mut report, || p.on_insert(&entry, &context(used)));
         }
         report.decisions.last_mut().unwrap().admit = true;
+        if store {
+            report.decisions.last_mut().unwrap().store_snapshot = true;
+            report.snapshots_stored += 1;
+            estimator.observe(entry.snapshot.as_ref().unwrap());
+        }
         let ancestors = history.ancestors(&entry);
         register_resident(&mut residents, entry.clone(), ancestors.clone());
         if let Some(rows) = &mut compact {
@@ -829,6 +917,10 @@ async fn replay_impl(
         if let Some(i) = decision.evict.iter().position(|id| *id == decision.node_id) {
             decision.evict.remove(i);
             decision.admit = false;
+            if decision.store_snapshot {
+                decision.store_snapshot = false;
+                report.snapshots_stored -= 1;
+            }
         }
         if used > capacity {
             return Err(invalid("cache exceeds capacity after enforcement"));
