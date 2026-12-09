@@ -112,6 +112,8 @@ class Totals:
                     "requested_value_bytes", "hit_value_bytes", "modeled_request_ms",
                     "modeled_request_cost_usd", "memory_bytes_after", "external_bytes_after",
                     "replay_time_ms", "replay_cost_usd", "snapshot_create_ms", "snapshot_restore_ms",
+                    "snapshot_create_work_ms", "fork_work_ms", "catchup_wait_ms", "background_tool_ms",
+                    "background_dropped_ms",
                     "snapshot_create_usd", "snapshot_restore_usd", "cache_overhead_ms", "cache_overhead_usd"):
             v[key] += 0
         result = dict(v)
@@ -139,12 +141,50 @@ class Totals:
 
 def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=None,
              external_budget_bytes=None, total_cache_budget_bytes=None,
-             decision_sink=None, event_sink=None, cache_enabled=None):
+             decision_sink=None, event_sink=None, cache_enabled=None, snapshot_timing="blocking",
+             hit_execution="lazy", prefork=False):
     """Run a policy OR validate one decision per access from another simulator.
 
     Sinks are optional callables receiving JSON-compatible dictionaries. A policy
     implements decide(node, event, context) -> Decision. The cache starts empty.
+
+    snapshot_timing: "blocking" charges each snapshot's full create time to the
+    request. "async" takes it in the background while the model generates the
+    next turn: only the part that outlasts the rollout's gap before its next
+    tool call is charged, and none after the rollout's last call. The gap comes
+    from the trace timeline (next call start - this call start - its runtime).
+    Full create work is reported as snapshot_create_work_ms either way.
+
+    hit_execution: "lazy" (default) serves a hit without touching the sandbox, so a
+    later miss must rebuild skipped stateful calls (restore + replay). "background"
+    returns the hit at once and runs the call in the rollout's own sandbox while the
+    model generates its next turn: the sandbox stays current, nothing is replayed, and
+    a miss waits only for background work the generation gaps have not covered
+    (catchup_wait_ms). Background work is reported as background_tool_ms; the part never
+    run (queued when the sandbox is replaced or the rollout ends) as background_dropped_ms.
+
+    prefork: each stored snapshot keeps one warm forked sandbox, prepared in the
+    background after creation and again after each use; a restore costs only the part
+    of the fork not ready yet (the paper's proactive forking, one copy per snapshot).
+    Timing uses the trace timeline.
     """
+    if snapshot_timing not in ("blocking", "async"):
+        raise EvaluationError("snapshot_timing must be 'blocking' or 'async'")
+    if hit_execution not in ("lazy", "background"):
+        raise EvaluationError("hit_execution must be 'lazy' or 'background'")
+    idle_after, idle_before = {}, {}
+    previous_in_rollout = {}
+    for event in trace.events:
+        earlier = previous_in_rollout.get(event["rollout_id"])
+        if earlier is not None:
+            gap = event["time_ms"] - earlier["time_ms"] - trace.nodes[earlier["node_id"]]["runtime_ms"]
+            idle_after[earlier["event_index"]] = max(gap, 0.0)
+            idle_before[event["event_index"]] = max(gap, 0.0)
+        previous_in_rollout[event["rollout_id"]] = event
+    if snapshot_timing != "async":
+        idle_after = {}
+    backlog = defaultdict(float)   # background work still running in each rollout's sandbox
+    warm_at = {}                   # stored snapshot -> time its warm fork is ready
     number(memory_budget_bytes, "memory_budget_bytes", integer=True)
     if external_budget_bytes is not None:
         number(external_budget_bytes, "external_budget_bytes", integer=True)
@@ -245,9 +285,57 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
                    requested_value_bytes=node["value_bytes"], hit_value_bytes=node["value_bytes"] if decision.hit else 0,
                    executed_tool_time_ms=0.0, executed_tool_cost_usd=0.0,
                    replay_time_ms=0.0, replay_cost_usd=0.0,
-                   snapshot_create_ms=0.0, snapshot_restore_ms=0.0,
-                   snapshot_create_usd=0.0, snapshot_restore_usd=0.0)
-        if not decision.hit:
+                   snapshot_create_ms=0.0, snapshot_restore_ms=0.0, snapshot_create_work_ms=0.0,
+                   snapshot_create_usd=0.0, snapshot_restore_usd=0.0,
+                   catchup_wait_ms=0.0, background_tool_ms=0.0, fork_work_ms=0.0,
+                   background_dropped_ms=0.0)
+        rollout = event["rollout_id"]
+        if hit_execution == "background":
+            # generation time since the previous call drains the background queue
+            backlog[rollout] = max(0.0, backlog[rollout] - idle_before.get(index, 0.0))
+        if decision.hit and hit_execution == "background" and node["tool_call"]["mutates_state"]:
+            row["background_tool_ms"] = estimate["runtime_ms"]
+            backlog[rollout] += estimate["runtime_ms"]
+        if not decision.hit and hit_execution == "background":
+            # The miss runs once the sandbox is current: either wait for its background
+            # queue, or replace it from the deepest stored snapshot and replay the rest,
+            # whichever is sooner (the queue is dropped in the second case).
+            chain, ancestor = [], node["parent_id"]
+            while ancestor is not None:
+                chain.append(ancestor)
+                ancestor = trace.nodes[ancestor]["parent_id"]
+            restore = next((x for x in chain if x in entries and entries[x].has_snapshot), None)
+            restore_ms = 0.0
+            if restore is not None:
+                restore_ms = estimated[restore]["snapshot_restore_ms"]
+                if prefork:
+                    ready = warm_at.get(restore, event["time_ms"])
+                    restore_ms = min(restore_ms, max(0.0, ready - event["time_ms"]))
+            floor = trace.nodes[restore]["depth"] if restore is not None else 0
+            replay = [x for x in reversed(chain) if trace.nodes[x]["depth"] > floor
+                      and trace.nodes[x]["tool_call"]["mutates_state"]]
+            rebuild_ms = restore_ms + sum(estimated[x]["runtime_ms"] for x in replay)
+            if rebuild_ms < backlog[rollout]:
+                if restore is not None:
+                    row["snapshot_restores"] = 1
+                    row["snapshot_restore_ms"] = restore_ms
+                    row["fork_work_ms"] = estimated[restore]["snapshot_restore_ms"]
+                    row["snapshot_restore_usd"] = estimated[restore]["snapshot_restore_usd"]
+                    if prefork:
+                        now = event["time_ms"]
+                        warm_at[restore] = max(now, warm_at.get(restore, now)) + estimated[restore]["snapshot_restore_ms"]
+                row["replayed_calls"] = len(replay)
+                row["replay_time_ms"] = sum(estimated[x]["runtime_ms"] for x in replay)
+                row["replay_cost_usd"] = sum(estimated[x]["tool_cost_usd"] for x in replay)
+                # the old sandbox is replaced: its queued background work never runs
+                row["background_dropped_ms"] = backlog[rollout]
+            else:
+                row["catchup_wait_ms"] = backlog[rollout]
+            backlog[rollout] = 0.0
+            row["executed_calls"] = 1 + row["replayed_calls"]
+            row["executed_tool_time_ms"] = estimate["runtime_ms"] + row["replay_time_ms"]
+            row["executed_tool_cost_usd"] = estimate["tool_cost_usd"] + row["replay_cost_usd"]
+        elif not decision.hit:
             live_depth = live_depths.get(event["rollout_id"], 0)
             chain, ancestor = [], node["parent_id"]
             while ancestor is not None:
@@ -259,6 +347,11 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
                 live_depth = trace.nodes[restore]["depth"]
                 row["snapshot_restores"] = 1
                 row["snapshot_restore_ms"] = estimated[restore]["snapshot_restore_ms"]
+                row["fork_work_ms"] = estimated[restore]["snapshot_restore_ms"]
+                if prefork:
+                    now, ready = event["time_ms"], warm_at.get(restore, event["time_ms"])
+                    row["snapshot_restore_ms"] = min(row["snapshot_restore_ms"], max(0.0, ready - now))
+                    warm_at[restore] = max(now, ready) + estimated[restore]["snapshot_restore_ms"]
                 row["snapshot_restore_usd"] = estimated[restore]["snapshot_restore_usd"]
             replay = [x for x in reversed(chain) if trace.nodes[x]["depth"] > live_depth]
             row["replayed_calls"] = len(replay)
@@ -269,14 +362,22 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
             row["executed_tool_cost_usd"] = estimate["tool_cost_usd"] + row["replay_cost_usd"]
             live_depths[event["rollout_id"]] = node["depth"] - int(not node["tool_call"]["mutates_state"])
         if decision.store_snapshot:
+            row["snapshot_create_work_ms"] = estimate["snapshot_create_ms"]
+            if prefork:
+                row["fork_work_ms"] += estimate["snapshot_restore_ms"]
             row["snapshot_create_ms"] = estimate["snapshot_create_ms"]
+            if snapshot_timing == "async":
+                # No later call in this rollout: nothing ever waits for the snapshot.
+                idle = idle_after.get(index, math.inf)
+                row["snapshot_create_ms"] = max(0.0, estimate["snapshot_create_ms"] - idle)
             row["snapshot_create_usd"] = estimate["snapshot_create_usd"]
         row["cache_overhead_ms"] = (costs.lookup_ms * cache_enabled + costs.policy_ms * cache_enabled
                                     + costs.insert_ms * decision.admit + costs.eviction_ms * len(decision.evict))
         row["cache_overhead_usd"] = (costs.lookup_usd * cache_enabled + costs.policy_usd * cache_enabled
                                      + costs.insert_usd * decision.admit + costs.eviction_usd * len(decision.evict))
         row["modeled_request_ms"] = (row["executed_tool_time_ms"] + row["snapshot_create_ms"]
-                                     + row["snapshot_restore_ms"] + row["cache_overhead_ms"])
+                                     + row["snapshot_restore_ms"] + row["cache_overhead_ms"]
+                                     + row["catchup_wait_ms"])
         row["modeled_request_cost_usd"] = (row["executed_tool_cost_usd"] + row["snapshot_create_usd"]
                                            + row["snapshot_restore_usd"] + row["cache_overhead_usd"])
         if decision.hit:
@@ -287,10 +388,18 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
             del entries[victim]
         if decision.admit:
             entries[node_id] = Entry(node_id, new_memory, new_external, decision.store_snapshot, index, 1)
+            if decision.store_snapshot:
+                # warm fork ready after the call, its snapshot, and one fork
+                warm_at[node_id] = (event["time_ms"] + estimate["runtime_ms"] + estimate["snapshot_create_ms"]
+                                    + estimate["snapshot_restore_ms"])
         memory, external = resulting_memory, resulting_external
         peak_memory, peak_external = max(peak_memory, memory), max(peak_external, external)
         peak_combined = max(peak_combined, memory + external)
         row["memory_bytes_after"], row["external_bytes_after"] = memory, external
+        if hit_execution == "background" and event["is_last"]:
+            # the rollout is done: background work still queued is abandoned with its sandbox
+            row["background_dropped_ms"] += backlog[rollout]
+            backlog[rollout] = 0.0
         total.add(row)
         for field, by_value in groups.items():
             by_value[str(row[field])].add(row)
@@ -335,7 +444,8 @@ def evaluate(trace, *, memory_budget_bytes, policy=None, decisions=None, costs=N
         "policy": getattr(policy, "name", "decision-log"),
         "memory_budget_bytes": memory_budget_bytes, "external_budget_bytes": external_budget_bytes,
         "total_cache_budget_bytes": total_cache_budget_bytes,
-        "cache_enabled": cache_enabled,
+        "cache_enabled": cache_enabled, "snapshot_timing": snapshot_timing,
+        "hit_execution": hit_execution, "prefork": prefork,
         "cost_model": costs.as_dict(), "trace_validation": trace.validation,
         "validation": {"valid": True, "decisions_checked": len(trace.events), "starts_empty": True},
         "assumptions": [

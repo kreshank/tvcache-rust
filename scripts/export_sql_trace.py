@@ -81,13 +81,14 @@ def export(source, output, checkpoints=False, model_revision=None, workload="sky
             if event["hit"]:
                 raise ValueError("First access was a hit with no uncached execution cost")
             value_bytes = len(event["result"].encode())
+            snapshot = event.get("snapshot_candidate")  # measured by the capture (terminal tools)
             nodes[node_id] = dict(
                 node_id=node_id, task_id=task, depth=len(path), parent_id=parent, key=path,
                 first_seen_event=index, cache_entry_bytes=(
                     graph[server_key]["size_in_bytes"] - len(server_key.encode()) + len(key.encode())
                     if server_key in graph else len(key.encode()) + value_bytes + 33
-                ), value_bytes=value_bytes, runtime_ms=1000 * event.get("tool_wall_s", event.get("sql_wall_s", 0)),
-                tool_cost_usd=0, snapshot_candidate=None,
+                ) + (snapshot["handle_bytes"] if snapshot else 0), value_bytes=value_bytes, runtime_ms=1000 * event.get("tool_wall_s", event.get("sql_wall_s", 0)),
+                tool_cost_usd=0, snapshot_candidate=snapshot,
                 tool_call=call,
             )
         if parent is not None:

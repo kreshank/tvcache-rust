@@ -8,3 +8,8 @@ results/*
 !/data/synthetic/large-*/README.md
 /data/synthetic/size-timing-*/
 runs/
+
+# job output and generated reports
+logs/
+*.out
+tvcache-report.html

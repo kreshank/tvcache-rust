@@ -3,7 +3,12 @@ use std::io;
 use tokio::net::TcpStream;
 use tracing::error;
 
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
 use crate::{
+    live_policy::{InsertMeta, LiveEngine},
+    policy::SnapshotCost,
     protocol_primitives,
     tvcache::tcg_entries_to_json,
     types::{
@@ -14,11 +19,13 @@ use crate::{
 
 pub struct RequestHandler {
     cache: CacheSharedObject,
+    /// Set when the server runs a live cache policy (--cache-policy); Find/Insert go through it.
+    engine: Option<Arc<Mutex<LiveEngine>>>,
 }
 
 impl RequestHandler {
-    pub fn new(cache: CacheSharedObject) -> Self {
-        return Self { cache: cache };
+    pub fn new(cache: CacheSharedObject, engine: Option<Arc<Mutex<LiveEngine>>>) -> Self {
+        Self { cache, engine }
     }
 
     pub async fn handle_stream(&self, mut stream: TcpStream) {
@@ -152,6 +159,52 @@ impl RequestHandler {
                 Ok(Request::GetForkCost { task_id })
             }
 
+            11 => {
+                // task, path, runtime_ms u32, [u8 flag + u32 value], [u8 flag + u16 sandbox id],
+                // mutates_state u8, tool u16 string, [u8 flag + external_bytes u64,
+                // create_ms u32, restore_ms u32]
+                let task_id = protocol_primitives::read_string_u16(stream).await?;
+                let path = protocol_primitives::read_path(stream).await?;
+                let runtime = protocol_primitives::read_u32(stream).await?;
+                let value = match protocol_primitives::read_u8(stream).await? {
+                    0 => None,
+                    1 => Some(protocol_primitives::read_string_u32(stream).await?),
+                    flag => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid value flag: {flag}"))),
+                };
+                let sandbox_id = match protocol_primitives::read_u8(stream).await? {
+                    0 => None,
+                    1 => Some(protocol_primitives::read_string_u16(stream).await?),
+                    flag => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid sandbox flag: {flag}"))),
+                };
+                let mutates_state = protocol_primitives::read_u8(stream).await? == 1;
+                let tool = protocol_primitives::read_string_u16(stream).await?;
+                let snapshot = match protocol_primitives::read_u8(stream).await? {
+                    0 => None,
+                    1 => Some(SnapshotCost {
+                        external_bytes: protocol_primitives::read_u64(stream).await?,
+                        handle_bytes: 0,
+                        create_ms: protocol_primitives::read_u32(stream).await? as f64,
+                        restore_ms: protocol_primitives::read_u32(stream).await? as f64,
+                    }),
+                    flag => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid snapshot flag: {flag}"))),
+                };
+                let handle_bytes = sandbox_id.as_ref().map_or(0, |id| id.len() as u64);
+                Ok(Request::InsertMeasured {
+                    task_id,
+                    path,
+                    value,
+                    sandbox_id,
+                    runtime,
+                    meta: InsertMeta {
+                        tool,
+                        mutates_state,
+                        snapshot: snapshot.map(|s| SnapshotCost { handle_bytes, ..s }),
+                    },
+                })
+            }
+
+            12 => Ok(Request::PolicyStats),
+
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown request type: {request_type}"),
@@ -161,6 +214,69 @@ impl RequestHandler {
 
     async fn execute_request(&self, request: Request) -> Response {
         match request {
+            Request::Insert {
+                task_id,
+                path,
+                value,
+                sandbox_id,
+                runtime,
+                ..
+            } if self.engine.is_some() => {
+                let mut engine = self.engine.as_ref().unwrap().lock().await;
+                let outcome = engine
+                    .insert(&self.cache, task_id, path, value, sandbox_id, runtime, InsertMeta {
+                        mutates_state: true,
+                        ..Default::default()
+                    })
+                    .await;
+                Response::InsertResult {
+                    value_inserted: outcome.value_inserted,
+                    sandbox_inserted: outcome.sandbox_inserted,
+                }
+            }
+
+            Request::InsertMeasured {
+                task_id,
+                path,
+                value,
+                sandbox_id,
+                runtime,
+                meta,
+            } => {
+                if let Some(engine) = &self.engine {
+                    let mut engine = engine.lock().await;
+                    let outcome = engine
+                        .insert(&self.cache, task_id, path, value, sandbox_id, runtime, meta)
+                        .await;
+                    // JSON reply, so it can carry the snapshot request.
+                    match serde_json::to_string(&outcome) {
+                        Ok(json) => Response::Json { json },
+                        Err(error) => Response::Error { message: error.to_string() },
+                    }
+                } else {
+                    let tcg = {
+                        let mut cache = self.cache.lock().await;
+                        cache.get_tcg(task_id)
+                    };
+                    let (value_inserted, sandbox_inserted) = {
+                        let mut tcg = tcg.lock().await;
+                        tcg.insert(path, value, sandbox_id, runtime, None, false)
+                    };
+                    Response::InsertResult { value_inserted, sandbox_inserted }
+                }
+            }
+
+            Request::PolicyStats => {
+                let json = match &self.engine {
+                    Some(engine) => serde_json::to_string(&engine.lock().await.stats()),
+                    None => serde_json::to_string(&serde_json::json!({"policy": "none"})),
+                };
+                match json {
+                    Ok(json) => Response::Json { json },
+                    Err(error) => Response::Error { message: error.to_string() },
+                }
+            }
+
             Request::Insert {
                 task_id,
                 path,
@@ -184,6 +300,12 @@ impl RequestHandler {
                     value_inserted,
                     sandbox_inserted,
                 }
+            }
+
+            Request::Find { task_id, path } if self.engine.is_some() => {
+                let mut engine = self.engine.as_ref().unwrap().lock().await;
+                let (value, (sandbox_path, sandbox_id)) = engine.find(&self.cache, task_id, path).await;
+                Response::FindResult { value, sandbox_path, sandbox_id }
             }
 
             Request::Find { task_id, path } => {

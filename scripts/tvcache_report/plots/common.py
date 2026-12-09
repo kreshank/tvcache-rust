@@ -3,8 +3,9 @@ from dataclasses import dataclass
 import matplotlib.pyplot as plt
 
 NAMES = {"original": "Original", "fifo": "FIFO", "linear": "Linear", "lru": "LRU",
-         "lfu": "LFU", "lfu-persistent": "Persistent LFU", "mlp": "MLP"}
-COLORS = ("#475569", "#a64d00", "#6d28d9", "#1d4ed8", "#0e766e", "#be185d", "#0284c7")
+         "lfu": "LFU", "lfu-persistent": "Persistent LFU", "mlp": "MLP (synthetic)", "gdsf": "GDSF",
+         "linear-fit": "Linear (fitted)", "mlp-es": "MLP (ES, 2 layers)", "mlp-es1": "MLP (ES, 1 layer)"}
+COLORS = ("#475569", "#a64d00", "#6d28d9", "#1d4ed8", "#0e766e", "#be185d", "#0284c7", "#15803d")
 BACKEND_COLORS = {"cpu-reference":"#475569", "cpu-compact":"#1d4ed8",
                   "gpu-upload":"#a64d00", "gpu-resident":"#0e766e"}
 

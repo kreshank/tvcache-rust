@@ -1,6 +1,11 @@
 """Split a tvcache-synthetic-v1 trace by task into train/val/test sub-traces.
 
 python -m tvcache_learn.split_trace SRC OUT --fractions 0.6 0.1 0.3 --seed 0
+python -m tvcache_learn.split_trace SRC OUT --folds 3 --seed 0   # OUT/fold{k}/{train,test}
+
+With --folds K, tasks are shuffled with the seed and dealt into K disjoint folds;
+fold k's test is that fold and its train is every other task, so each task is
+tested exactly once.
 
 Each sub-trace keeps its tasks' events in original order, renumbered from 0,
 with original timestamps. Stored per-event history features are dropped: they
@@ -29,6 +34,17 @@ def split_tasks(tasks, fractions, seed):
     if any(not p for p in parts):
         raise ValueError(f"{len(order)} tasks are too few for fractions {fractions}")
     return parts
+
+
+def fold_tasks(tasks, folds, seed):
+    """K disjoint, near-equal task sets covering every task."""
+    if folds < 2:
+        raise ValueError("need at least two folds")
+    order = sorted(tasks)
+    random.Random(seed).shuffle(order)
+    if len(order) < folds:
+        raise ValueError(f"{len(order)} tasks are too few for {folds} folds")
+    return [set(order[k::folds]) for k in range(folds)]
 
 
 def read_jsonl(path):
@@ -62,13 +78,21 @@ def main(argv=None):
     parser.add_argument("out", type=Path)
     parser.add_argument("--fractions", nargs=3, type=float, default=[0.6, 0.1, 0.3])
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--folds", type=int, help="k-fold by task instead of train/val/test fractions")
     args = parser.parse_args(argv)
     nodes = read_jsonl(args.src / "nodes.jsonl")
     events = read_jsonl(args.src / "events.jsonl")
     manifest_path = args.src / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"format": "tvcache-synthetic-v1"}
-    parts = split_tasks({n["task_id"] for n in nodes}, args.fractions, args.seed)
-    for name, tasks in zip(NAMES, parts):
+    all_tasks = {n["task_id"] for n in nodes}
+    if args.folds:
+        folds = fold_tasks(all_tasks, args.folds, args.seed)
+        outputs = []
+        for k, test in enumerate(folds):
+            outputs += [(f"fold{k}/train", all_tasks - test), (f"fold{k}/test", test)]
+    else:
+        outputs = list(zip(NAMES, split_tasks(all_tasks, args.fractions, args.seed)))
+    for name, tasks in outputs:
         out = args.out / name
         out.mkdir(parents=True, exist_ok=True)
         (out / "summary.json").unlink(missing_ok=True)
@@ -78,12 +102,13 @@ def main(argv=None):
         meta = {k: v for k, v in manifest.items() if k != "files_sha256"}
         meta.update(events=len(sub_events), nodes=len(sub_nodes),
                     split={"source": str(args.src.resolve()), "name": name, "seed": args.seed,
-                           "fractions": args.fractions, "tasks": sorted(tasks)})
+                           "fractions": None if args.folds else args.fractions, "folds": args.folds,
+                           "tasks": sorted(tasks)})
         (out / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n")
         stats = {k: v for k, v in load_trace(out).validation.items() if k not in ("valid", "sha256_verified")}
         (out / "summary.json").write_text(json.dumps(stats, indent=2) + "\n")
         load_trace(out)  # recheck with the summary in place
-        print(f"{name:<5} {len(tasks):>4} tasks {len(sub_events):>7} events {len(sub_nodes):>6} nodes "
+        print(f"{name:<11} {len(tasks):>4} tasks {len(sub_events):>7} events {len(sub_nodes):>6} nodes "
               f"{stats['unique_cache_entry_bytes'] / 2**20:7.2f} MiB", flush=True)
 
 

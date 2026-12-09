@@ -21,6 +21,7 @@ WORKLOADS = {
     "terminalbench_medium_temp1": [512, 1024, 2048],
 }
 SNAPSHOTS = True
+SNAPSHOT_RULE = "all"
 ROLLOUTS = ROOT.parent / "tvcache-rollouts"
 MODEL = ROOT / "results/learned-1g-val/models/small-belady.json"
 REPLAY = ROOT / "target/release/replay"
@@ -74,7 +75,20 @@ def main(argv=None):
     parser.add_argument("--workload", action="append", metavar="NAME[:MB,MB,...]",
                         help="repeat to select workloads and optionally override their budgets in MiB")
     parser.add_argument("--snapshots", action=argparse.BooleanOptionalAction, default=SNAPSHOTS)
+    parser.add_argument("--snapshot-rule", choices=replay.SNAPSHOT_RULES, default=SNAPSHOT_RULE,
+                        help="which admitted entries keep snapshots under baseline policies: "
+                             "all, or the paper's runtime > create + restore rule; gdsf chooses its own")
+    parser.add_argument("--hit-execution", choices=("lazy", "background"), default="lazy",
+                        help="background: return hits at once and run stateful calls in the rollout's "
+                             "sandbox during generation, so later misses need no prefix replay")
+    parser.add_argument("--prefork", action="store_true",
+                        help="keep one warm fork per stored snapshot (proactive forking)")
+    parser.add_argument("--snapshot-timing", choices=("blocking", "async"), default="blocking",
+                        help="async: snapshots are taken while the model generates; only the part "
+                             "outlasting the gap before the rollout's next call is charged")
     parser.add_argument("--policies", nargs="+", choices=replay.POLICIES, default=replay.POLICIES)
+    parser.add_argument("--policy-files", type=Path,
+                        help="JSON {workload: {linear|mlp|mlp1|gdsf: path}} of per-trace fitted policies")
     parser.add_argument("--limit-events", type=int, help="optional prefix length for smoke tests")
     parser.add_argument("--hardware", choices=("auto", "off", "cpu", "cuda"), default=HARDWARE)
     parser.add_argument("--gpu-percent", type=float, nargs="+", default=GPU_PERCENT,
@@ -106,6 +120,8 @@ def main(argv=None):
     args.gpu_percent = tuple(sorted(set(args.gpu_percent)))
     for key in ("rollouts", "model", "replay", "persistent_weights", "output"):
         setattr(args, key, getattr(args, key).resolve())
+    if args.policy_files:
+        args.policy_files = json.loads(args.policy_files.read_text())
 
     workloads = {}
     for value in args.workload or WORKLOADS:
@@ -148,9 +164,12 @@ def main(argv=None):
             for path in required:
                 if not path.is_file():
                     parser.error(f"required input does not exist: {path}")
-            print(f"Snapshots {'on' if args.snapshots else 'off'} · backend profiling {args.hardware}", flush=True)
+            rule = f" ({args.snapshot_rule})" if args.snapshots else ""
+            print(f"Snapshots {'on' if args.snapshots else 'off'}{rule} · backend profiling {args.hardware}", flush=True)
             data = replay.benchmark(args, workloads)
             data["settings"] = dict(workloads=workloads, snapshots=args.snapshots,
+                                    snapshot_rule=args.snapshot_rule if args.snapshots else None,
+                                    snapshot_timing=args.snapshot_timing,
                                     hardware=args.hardware, gpu_percent=args.gpu_percent,
                                     policies=args.policies, limit_events=args.limit_events,
                                     rollout_root=str(args.rollouts), model=str(args.model),

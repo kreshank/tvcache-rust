@@ -237,6 +237,14 @@ impl CachePolicy for Admitted {
         }
     }
 
+    fn store_snapshot(&mut self, entry: &EntryMeta, context: &CacheContext) -> bool {
+        self.inner.store_snapshot(entry, context)
+    }
+
+    fn on_snapshot_attached(&mut self, entry: &EntryMeta, context: &CacheContext) {
+        self.inner.on_snapshot_attached(entry, context)
+    }
+
     fn choose_victim(
         &mut self,
         incoming: Option<&EntryMeta>,

@@ -9,15 +9,17 @@ use tvcache::{
         admission::{parse_gate, AdmissionDump, Admitted, Gate},
         classic::ClassicPolicy,
         fifo::FifoPolicy,
+        gdsf::{GdsfParams, GdsfPolicy},
         linear::{LinearPolicy, LinearWeights},
         mlp::MlpPolicy,
+        snapshot::SnapshotRule,
         synthetic::*,
         CachePolicy,
     },
-    replay::{replay_bytes, replay_mlp_bytes, ReplayBackend, ReplayReport},
+    replay::{replay_bytes, replay_mlp_rule, replay_snapshots, ReplayBackend, ReplayReport},
 };
 
-const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|all CAPACITY (N MiB or NKiB) [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON] [--decisions=DIR] [--backend=cpu-reference|cpu-compact|gpu-upload|gpu-resident] [--gpu-budget-bytes=N] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]] [--admission=second|learned:FILE|record:FILE]";
+const USAGE: &str = "Usage: cargo run --bin replay -- DATASET_DIR original|fifo|both|linear|lru|lfu|mlp|gdsf|all CAPACITY (N MiB or NKiB) [LINEAR_WEIGHTS_JSON|MLP_MODEL_JSON|GDSF_PARAMS_JSON] [--snapshot-rule=off|all|paper|policy] [--decisions=DIR] [--backend=cpu-reference|cpu-compact|gpu-upload|gpu-resident] [--gpu-budget-bytes=N] [--profile] [--limit-events=N] [--dump-candidates=FILE [--dump-per-eviction=K] [--dump-seed=N] [--dump-affected]] [--admission=second|learned:FILE|record:FILE]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,6 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut gpu_budget = None;
     let mut limit_events: Option<usize> = None;
     let mut admission: Option<String> = None;
+    let mut rule = SnapshotRule::Off;
     let mut args = Vec::new();
     for arg in std::env::args().skip(1) {
         if let Some(dir) = arg.strip_prefix("--decisions=") {
@@ -51,6 +54,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             profile = true;
         } else if arg == "--dump-affected" {
             dump_affected = true;
+        } else if let Some(value) = arg.strip_prefix("--snapshot-rule=") {
+            rule = SnapshotRule::parse(value)?;
         } else if let Some(spec) = arg.strip_prefix("--admission=") {
             admission = Some(spec.to_string());
         } else {
@@ -60,14 +65,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !(args.len() == 3 || args.len() == 4)
         || !matches!(
             args[1].as_str(),
-            "original" | "fifo" | "both" | "linear" | "lru" | "lfu" | "mlp" | "all"
+            "original" | "fifo" | "both" | "linear" | "lru" | "lfu" | "mlp" | "gdsf" | "all"
         )
-        || (args.len() == 4 && !matches!(args[1].as_str(), "linear" | "mlp" | "all"))
+        || (args.len() == 4 && !matches!(args[1].as_str(), "linear" | "mlp" | "gdsf" | "all"))
         || (args[1] == "mlp" && args.len() != 4)
     {
         return Err(USAGE.into());
     }
     let mode = args[1].as_str();
+    if rule != SnapshotRule::Off {
+        if dump_path.is_some() || (backend != "cpu-reference" && mode != "mlp") {
+            return Err("--snapshot-rule: no candidate dumps; non-reference backends need mlp".into());
+        }
+        if rule == SnapshotRule::Policy && matches!(mode, "original" | "both" | "all") {
+            return Err("--snapshot-rule=policy needs a policy; original has none".into());
+        }
+    }
     if dump_path.is_some() && matches!(mode, "original" | "both" | "all") {
         return Err("--dump-candidates needs exactly one non-original policy".into());
     }
@@ -96,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = PathBuf::from(&args[0]);
     let capacity = parse_capacity(&args[2])?;
     let weights: LinearWeights = match args.get(3) {
-        Some(path) if mode != "mlp" => serde_json::from_reader(File::open(path)?)?,
+        Some(path) if !matches!(mode, "mlp" | "gdsf") => serde_json::from_reader(File::open(path)?)?,
         _ => LinearWeights::default(),
     };
     let linear = LinearPolicy::new(weights)?;
@@ -156,37 +169,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut reports = Vec::new();
+    let run = |policy: Option<Box<dyn CachePolicy>>| {
+        let (catalog, events) = (&catalog, &events);
+        async move {
+            if rule == SnapshotRule::Off {
+                replay_bytes(catalog, events, capacity, policy, None).await
+            } else {
+                replay_snapshots(catalog, events, capacity, policy, rule).await
+            }
+        }
+    };
     if matches!(mode, "original" | "both" | "all") {
-        reports.push(replay_bytes(&catalog, &events, capacity, None, None).await?);
+        reports.push(run(None).await?);
     }
     if matches!(mode, "fifo" | "both" | "all") {
-        reports.push(
-            replay_bytes(
-                &catalog,
-                &events,
-                capacity,
-                Some(gated(Box::new(FifoPolicy::default()))?),
-                None,
-            )
-            .await?,
-        );
+        reports.push(run(Some(gated(Box::<FifoPolicy>::default())?)).await?);
     }
     if matches!(mode, "linear" | "all") {
-        reports.push(replay_bytes(&catalog, &events, capacity, Some(gated(Box::new(linear))?), None).await?);
+        reports.push(run(Some(gated(Box::new(linear))?)).await?);
     }
     if matches!(mode, "lru" | "all") {
-        reports.push(replay_bytes(&catalog, &events, capacity, Some(gated(Box::new(ClassicPolicy::lru()))?), None).await?);
+        reports.push(run(Some(gated(Box::new(ClassicPolicy::lru()))?)).await?);
     }
     if matches!(mode, "lfu" | "all") {
-        reports.push(replay_bytes(&catalog, &events, capacity, Some(gated(Box::new(ClassicPolicy::lfu()))?), None).await?);
+        reports.push(run(Some(gated(Box::new(ClassicPolicy::lfu()))?)).await?);
+    }
+    if mode == "gdsf" {
+        let params: GdsfParams = match args.get(3) {
+            Some(path) => serde_json::from_reader(File::open(path)?)?,
+            None => GdsfParams::default(),
+        };
+        reports.push(run(Some(gated(Box::new(GdsfPolicy::new(params)))?)).await?);
     }
     if mode == "mlp" {
         let mlp = MlpPolicy::from_json(BufReader::new(File::open(&args[3])?))?;
         if admission.is_some() {
-            reports.push(replay_bytes(&catalog, &events, capacity, Some(gated(Box::new(mlp))?), None).await?);
+            reports.push(run(Some(gated(Box::new(mlp))?)).await?);
         } else {
-            reports.push(replay_mlp_bytes(&catalog, &events, capacity, mlp, backend,
-                                          profile, gpu_budget).await?);
+            reports.push(replay_mlp_rule(&catalog, &events, capacity, mlp, backend,
+                                         profile, gpu_budget, rule).await?);
         }
     }
     for dump in &dumps {
